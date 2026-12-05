@@ -4240,320 +4240,537 @@ class AIOrchestrator:
 def start_health_server(orchestrator):
     port = int(os.environ.get("PORT", 10000))
 
+    def _to_float(val, default: float = 0.0) -> float:
+        try:
+            num = float(val)
+            return num if math.isfinite(num) else default
+        except (TypeError, ValueError):
+            return default
+
+    def _to_int(val, default: int = 0) -> int:
+        try:
+            return int(float(val))
+        except (TypeError, ValueError):
+            return default
+
     def _token_ok(token: str) -> bool:
         return bool(Config.DASHBOARD_TOKEN) and hmac.compare_digest(str(token or ""), Config.DASHBOARD_TOKEN)
 
     def _ctl_form(action: str, label: str, extra: Optional[dict] = None) -> str:
         if not Config.DASHBOARD_TOKEN:
-            return "<span style='color:#777;font-size:11px'>(DASHBOARD_TOKEN set karein)</span>"
+            return "<span style='color:#8b949e;font-size:11px'>(DASHBOARD_TOKEN set karein)</span>"
         hidden = "".join(
             f"<input type='hidden' name='{html.escape(str(k))}' value='{html.escape(str(v))}'>"
-            for k, v in (extra or {}).items())
-        return (f"<form method='post' action='{action}' style='display:inline'>{hidden}"
-                f"<input type='password' name='token' placeholder='token' style='width:64px;font-size:11px'> "
-                f"<button class='btn' type='submit' style='border:0;cursor:pointer'>{label}</button></form>")
+            for k, v in (extra or {}).items()
+        )
+        return (
+            f"<form method='post' action='{action}' style='display:inline'>{hidden}"
+            f"<input type='password' name='token' placeholder='token' "
+            f"style='width:68px;font-size:11px;padding:3px 6px;border-radius:5px;"
+            f"border:1px solid #30363d;background:#090d16;color:#e6edf3'> "
+            f"<button class='btn' type='submit' style='border:0;cursor:pointer'>{label}</button></form>"
+        )
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
 
         def _json(self, payload, status=200):
-            body = json.dumps(payload, indent=2, default=str).encode()
+            body = json.dumps(payload, indent=2, default=str).encode("utf-8")
             self.send_response(status)
-            self.send_header("Content-type", "application/json")
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
         def _api_state(self):
-            mem = orchestrator.memory.get_or_create_state()
+            mem = orchestrator.memory.get_or_create_state() or {}
             with orchestrator.trade_lock:
                 trades = [dict(t) for t in orchestrator.active_trades.values()]
             mcb = orchestrator.is_mcb_tripped()
             dcb = orchestrator.is_daily_cb_active()
             wcb = orchestrator.is_weekly_cb_active()
+            wins = _to_int(mem.get("total_wins"), 0)
+            losses = _to_int(mem.get("total_losses"), 0)
+            closed_total = max(_to_int(mem.get("total_trades_closed"), 0), wins + losses)
+            win_pct = round((wins / closed_total * 100.0), 1) if closed_total > 0 else 0.0
+            loss_pct = round((losses / closed_total * 100.0), 1) if closed_total > 0 else 0.0
             return {
                 "version": "11.0-PRO",
-                "uptime_s": int(time.time() - orchestrator.start_time),
+                "uptime_s": max(0, int(time.time() - orchestrator.start_time)),
                 "assets": {a: dict(orchestrator.asset_state.get(a, {})) for a in Config.ASSETS},
                 "active_trades": trades,
                 "pending": len(orchestrator.pending_queue.pending),
                 "radar": orchestrator.impulse.radar(),
                 "circuit_breakers": {"mcb": mcb, "daily": dcb, "weekly": wcb},
-                "memory": {k: mem.get(k) for k in ("accepted_signals_count", "rejected_signals_count",
-                                                   "total_trades_closed", "total_wins", "total_losses", "total_pnl")},
+                "performance": {
+                    "wins": wins,
+                    "losses": losses,
+                    "closed_trades": closed_total,
+                    "win_pct": win_pct,
+                    "loss_pct": loss_pct,
+                },
+                "memory": {
+                    k: mem.get(k)
+                    for k in (
+                        "accepted_signals_count",
+                        "rejected_signals_count",
+                        "total_trades_closed",
+                        "total_wins",
+                        "total_losses",
+                        "total_pnl",
+                    )
+                },
             }
 
         def do_POST(self):
             try:
-                length = int(self.headers.get('Content-Length', 0) or 0)
-            except ValueError:
+                length = _to_int(self.headers.get("Content-Length"), 0)
+            except Exception:
                 length = 0
-            raw = self.rfile.read(min(max(length, 0), 4096)).decode('utf-8', 'ignore')
+            raw = self.rfile.read(min(max(length, 0), 4096)).decode("utf-8", "ignore")
             form = urllib.parse.parse_qs(raw)
-            if not _token_ok(form.get('token', [''])[0]):
+            if not _token_ok(form.get("token", [""])[0]):
+                msg = "Forbidden: token galat ya DASHBOARD_TOKEN set nahi hai.".encode("utf-8")
                 self.send_response(403)
-                self.send_header("Content-type", "text/plain; charset=utf-8")
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(msg)))
                 self.end_headers()
-                self.wfile.write("Forbidden: token galat ya DASHBOARD_TOKEN set nahi hai.".encode())
+                self.wfile.write(msg)
                 return
-            path_only = self.path.split('?')[0]
-            if path_only == '/reset_mcb':
+            path_only = self.path.split("?")[0]
+            if path_only == "/reset_mcb":
                 orchestrator.reset_mcb()
-            elif path_only == '/close_trade':
+            elif path_only == "/close_trade":
                 try:
-                    tid = int(form.get('id', ['0'])[0])
+                    tid = _to_int(form.get("id", ["0"])[0], 0)
                     with orchestrator.trade_lock:
                         trade = orchestrator.active_trades.get(tid)
                         if trade:
-                            curr = orchestrator.asset_state.get(trade['asset'], {}).get("price") or trade['entry']
-                            raw_move = (curr - trade['entry']) if trade['direction'] == 'BUY' else (trade['entry'] - curr)
+                            curr = _to_float(
+                                orchestrator.asset_state.get(trade["asset"], {}).get("price"),
+                                _to_float(trade.get("entry"), 0.0),
+                            )
+                            entry_px = _to_float(trade.get("entry"), curr)
+                            raw_move = (curr - entry_px) if trade.get("direction") == "BUY" else (entry_px - curr)
                             orchestrator._close_trade(tid, curr, raw_move, "ManualDashboardClose")
                 except Exception as e:
                     logger.error(f"Manual close error: {e}")
             self.send_response(303)
-            self.send_header('Location', '/')
+            self.send_header("Location", "/")
             self.end_headers()
 
         def do_GET(self):
-            path_only = self.path.split('?')[0]
+            path_only = self.path.split("?")[0]
 
-            if path_only in ('/reset_mcb', '/close_trade'):
+            if path_only in ("/reset_mcb", "/close_trade"):
+                msg = "Yeh action ab sirf dashboard ke form (POST + token) se chalega.".encode("utf-8")
                 self.send_response(405)
-                self.send_header("Content-type", "text/plain; charset=utf-8")
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(msg)))
                 self.end_headers()
-                self.wfile.write("Yeh action ab sirf dashboard ke form (POST + token) se chalega.".encode())
+                self.wfile.write(msg)
                 return
 
-            if path_only == '/api/state':
+            if path_only == "/api/state":
                 self._json(self._api_state())
                 return
 
-            if path_only == '/api/diagnostics':
+            if path_only == "/api/diagnostics":
                 self._json({
                     "funnel_24h": orchestrator.db.get_rejection_funnel(24),
                     "radar": orchestrator.impulse.radar(),
                 })
                 return
 
-            if path_only in ('/backtest', '/backtest/result'):
+            if path_only in ("/backtest", "/backtest/result"):
                 q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-                if Config.DASHBOARD_TOKEN and not _token_ok(q.get('token', [''])[0]):
+                if Config.DASHBOARD_TOKEN and not _token_ok(q.get("token", [""])[0]):
                     self._json({"error": "token required (?token=...)"}, 403)
                     return
-                if path_only == '/backtest/result':
+                if path_only == "/backtest/result":
                     self._json(orchestrator.backtest_state)
                     return
-                symbol = q.get('symbol', ['BTCUSDT'])[0].upper()
+                symbol = q.get("symbol", ["BTCUSDT"])[0].upper()
                 if symbol not in Config.BACKTEST_SYMBOLS:
                     self._json({"error": f"symbol must be one of {Config.BACKTEST_SYMBOLS}"}, 400)
                     return
-                try:
-                    days = max(30, min(365, int(q.get('days', ['180'])[0])))
-                except ValueError:
-                    days = 180
+                days = max(30, min(365, _to_int(q.get("days", ["180"])[0], 180)))
                 started = orchestrator.run_impulse_backtest(symbol, days)
-                self._json({"status": "started" if started else "already_running",
-                            "result_url": "/backtest/result"})
+                self._json({
+                    "status": "started" if started else "already_running",
+                    "result_url": "/backtest/result",
+                })
                 return
 
-            if self.path == '/rejections':
-                self.send_response(200)
-                self.send_header("Content-type", "application/json")
-                self.end_headers()
+            if path_only == "/rejections":
                 try:
                     conn = orchestrator.db._get_conn()
                     cur = conn.cursor()
-                    cur.execute("SELECT datetime(timestamp, 'unixepoch'), asset, price, score, reason, gate_name, regime, status FROM rejected_signals ORDER BY timestamp DESC LIMIT 50")
+                    cur.execute(
+                        "SELECT datetime(timestamp, 'unixepoch'), asset, price, score, reason, gate_name, regime, status "
+                        "FROM rejected_signals ORDER BY timestamp DESC LIMIT 50"
+                    )
                     rows = cur.fetchall()
-                    data = [{"time": r[0], "asset": r[1], "price": r[2], "score": r[3], "reason": r[4], "gate": r[5], "regime": r[6], "status": r[7]} for r in rows]
-                    self.wfile.write(json.dumps(data, indent=2).encode())
+                    data = [
+                        {
+                            "time": r[0],
+                            "asset": r[1],
+                            "price": r[2],
+                            "score": r[3],
+                            "reason": r[4],
+                            "gate": r[5],
+                            "regime": r[6],
+                            "status": r[7],
+                        }
+                        for r in rows
+                    ]
+                    self._json(data, 200)
                 except Exception as e:
-                    self.wfile.write(json.dumps({"error": str(e)}).encode())
+                    self._json({"error": str(e)}, 200)
                 return
 
-            if self.path.startswith('/observations'):
-                self.send_response(200)
-                self.send_header("Content-type", "application/json")
-                self.end_headers()
+            if path_only == "/observations":
                 try:
                     obs = orchestrator.db.get_recent_observations(50)
-                    self.wfile.write(json.dumps(obs, indent=2).encode())
+                    self._json(obs, 200)
                 except Exception as e:
-                    self.wfile.write(json.dumps({"error": str(e)}).encode())
+                    self._json({"error": str(e)}, 200)
                 return
 
-            if self.path == '/' or self.path == '/health':
-                self.send_response(200)
-                self.send_header("Content-type", "text/html; charset=utf-8")
-                self.end_headers()
-                mem = orchestrator.memory.get_or_create_state()
-                session_uptime = int(time.time() - orchestrator.start_time)
+            if path_only in ("/", "/health"):
+                mem = orchestrator.memory.get_or_create_state() or {}
+                session_uptime = max(0, int(time.time() - orchestrator.start_time))
                 sh, sm = session_uptime // 3600, (session_uptime % 3600) // 60
                 uptime_str = f"{sh}h {sm}m"
 
-                perf = orchestrator.db.get_performance_metrics(mem_fallback=mem)
+                accepted_cnt = _to_int(mem.get("accepted_signals_count"), 0)
+                rejected_cnt = _to_int(mem.get("rejected_signals_count"), 0)
+                wins = _to_int(mem.get("total_wins"), 0)
+                losses = _to_int(mem.get("total_losses"), 0)
+                closed_total = max(_to_int(mem.get("total_trades_closed"), 0), wins + losses)
+                win_pct = (wins / closed_total * 100.0) if closed_total > 0 else 0.0
+                loss_pct = (losses / closed_total * 100.0) if closed_total > 0 else 0.0
+                total_pnl = _to_float(mem.get("total_pnl"), 0.0)
+
                 session_name, _ = InstitutionalSignalEngine.get_ist_session()
                 mcb_active, mcb_min = orchestrator.is_mcb_tripped()
                 daily_active, daily_min = orchestrator.is_daily_cb_active()
                 weekly_active, weekly_min = orchestrator.is_weekly_cb_active()
-                
-                reset_form = _ctl_form('/reset_mcb', 'Reset')
-                cb_status = "🟢 All CB Normal"
+                fg_val = getattr(getattr(orchestrator, "news", None), "fear_greed", "N/A")
+
+                with orchestrator.trade_lock:
+                    active_count = len(orchestrator.active_trades)
+                with orchestrator.pending_queue.lock:
+                    pending_count = len(orchestrator.pending_queue.pending)
+
+                reset_form = _ctl_form("/reset_mcb", "Reset")
+                cb_status = "<span class='pill pill-ok'>🟢 All CB Normal</span>"
                 if mcb_active:
-                    cb_status = f"🔴 MCB TRIPPED ({mcb_min}m left) {reset_form}"
+                    cb_status = f"<span class='pill pill-bad'>🔴 MCB TRIPPED ({mcb_min}m left)</span> {reset_form}"
                 elif daily_active:
-                    cb_status = f"🔴 Daily CB ({daily_min}m left) {reset_form}"
+                    cb_status = f"<span class='pill pill-bad'>🔴 Daily CB ({daily_min}m left)</span> {reset_form}"
                 elif weekly_active:
-                    cb_status = f"🔴 Weekly CB ({weekly_min}m left) {reset_form}"
+                    cb_status = f"<span class='pill pill-bad'>🔴 Weekly CB ({weekly_min}m left)</span> {reset_form}"
 
                 asset_cards_html = ""
+                non_zero_cvd_assets = 0
                 for a in Config.ASSETS:
-                    st = orchestrator.asset_state.get(a, {})
-                    cvd_val = orchestrator.futures_stream.get_cvd(a.lower())
-                    fr_pct = st.get("funding_rate", 0.0) * 100
-                    ob_rat = st.get("ob_imbalance", 1.0)
-                    t15_cls = "badge-bull" if st.get("trend") == "BULLISH" else "badge-bear"
-                    t1h_cls = "badge-bull" if st.get("htf_trend") == "BULLISH" else "badge-bear"
+                    st = orchestrator.asset_state.get(a, {}) or {}
+                    price_val = _to_float(st.get("price"), 0.0)
+                    cvd_val = _to_float(orchestrator.futures_stream.get_cvd(a.lower()), 0.0)
+                    if abs(cvd_val) > 0.0:
+                        non_zero_cvd_assets += 1
+                    fr_pct = _to_float(st.get("funding_rate"), 0.0) * 100.0
+                    ob_rat = _to_float(st.get("ob_imbalance"), 1.0)
+                    rsi_val = _to_float(st.get("rsi"), 50.0)
+                    adx_val = _to_float(st.get("adx"), 20.0)
+                    abs_score = _to_int(st.get("absorption_score"), 0)
+                    abs_dir = html.escape(str(st.get("absorption_dir") or "N/A"))
+                    t15_txt = html.escape(str(st.get("trend") or "NEUTRAL"))
+                    t1h_txt = html.escape(str(st.get("htf_trend") or "NEUTRAL"))
+                    oi_q = html.escape(str(st.get("oi_quadrant") or "⚪ Neutral"))
+                    t15_cls = "badge-bull" if t15_txt == "BULLISH" else "badge-bear"
+                    t1h_cls = "badge-bull" if t1h_txt == "BULLISH" else "badge-bear"
+                    cvd_cls = "g" if cvd_val >= 0 else "r"
                     asset_cards_html += f"""
                     <div class="card">
-                        <div class="card-title">{Config.DISPLAY_NAMES.get(a, a)} <span class="price">${st.get('price', 0):,.2f}</span></div>
+                        <div class="card-title">
+                            <span>{html.escape(str(Config.DISPLAY_NAMES.get(a, a)))}</span>
+                            <span class="price">${price_val:,.2f}</span>
+                        </div>
                         <div class="metrics-grid">
-                            <div>15m Trend: <span class="{t15_cls}">{st.get('trend')}</span></div>
-                            <div>1h Trend: <span class="{t1h_cls}">{st.get('htf_trend')}</span></div>
-                            <div>OI Flow: <b>{st.get('oi_quadrant', '⚪ Neutral')}</b></div>
+                            <div>15m Trend: <span class="{t15_cls}">{t15_txt}</span></div>
+                            <div>1h Trend: <span class="{t1h_cls}">{t1h_txt}</span></div>
+                            <div>OI Flow: <b>{oi_q}</b></div>
                             <div>Funding: <b>{fr_pct:+.4f}%</b></div>
                             <div>OrderBook: <b>{ob_rat:.2f}x B/A</b></div>
-                            <div>RSI / ADX: <b>{st.get('rsi', 50):.1f} / {st.get('adx', 20):.1f}</b></div>
-                            <div>CVD: <b>{cvd_val:+,.1f}</b></div>
-                            <div>Absorption: <b>{st.get('absorption_score', 0)} ({st.get('absorption_dir') or 'N/A'})</b></div>
+                            <div>RSI / ADX: <b>{rsi_val:.1f} / {adx_val:.1f}</b></div>
+                            <div>CVD: <b class="{cvd_cls}">{cvd_val:+,.1f}</b></div>
+                            <div>Absorption: <b>{abs_score} ({abs_dir})</b></div>
                         </div>
                     </div>"""
 
                 pending_rows = ""
                 with orchestrator.pending_queue.lock:
-                    for k, p in orchestrator.pending_queue.pending.items():
-                        pending_rows += f"<tr><td><b>{p['asset']}</b></td><td>{p['direction']}</td><td>${p['entry']:,.2f}</td><td>{p['score']}</td><td>{p['confidence']}</td><td>Waiting 5m + OB Check...</td></tr>"
+                    for _, p in orchestrator.pending_queue.pending.items():
+                        dir_txt = html.escape(str(p.get("direction") or ""))
+                        dir_cls = "g" if dir_txt == "BUY" else "r"
+                        pending_rows += (
+                            f"<tr><td><b>{html.escape(str(p.get('asset', '')))}</b></td>"
+                            f"<td class='{dir_cls}'>{dir_txt}</td>"
+                            f"<td>${_to_float(p.get('entry'), 0.0):,.2f}</td>"
+                            f"<td>{html.escape(str(p.get('score', 0)))}</td>"
+                            f"<td>{html.escape(str(p.get('confidence', '')))}</td>"
+                            f"<td><span class='pill pill-warn'>Waiting 5m + OB Check...</span></td></tr>"
+                        )
                 if not pending_rows:
-                    pending_rows = "<tr><td colspan='6' style='color:#777'>No signals waiting in 5m verification queue</td></tr>"
+                    pending_rows = "<tr><td colspan='6' style='color:#8b949e'>No signals waiting in 5m verification queue</td></tr>"
 
                 active_rows = ""
                 with orchestrator.trade_lock:
                     for tid, trade in orchestrator.active_trades.items():
-                        curr = orchestrator.asset_state.get(trade['asset'], {}).get('price') or trade['entry']
-                        pnl = (curr - trade['entry']) if trade['direction'] == 'BUY' else (trade['entry'] - curr)
-                        pnl_pct = (pnl / trade['entry'] * 100) if trade['entry'] else 0
+                        asset_sym = str(trade.get("asset", ""))
+                        entry_px = _to_float(trade.get("entry"), 0.0)
+                        curr = _to_float(orchestrator.asset_state.get(asset_sym, {}).get("price"), entry_px)
+                        direction = str(trade.get("direction") or "BUY")
+                        pnl = (curr - entry_px) if direction == "BUY" else (entry_px - curr)
+                        pnl_pct = (pnl / entry_px * 100.0) if entry_px else 0.0
                         cls = "g" if pnl >= 0 else "r"
-                        tp_status = "TP2 Locked 🔒" if trade.get('tp2_hit') else ("TP1 Hit (BE) 🛡️" if trade.get('tp1_hit') else "Open (Waiting TP1)")
-                        btn = _ctl_form('/close_trade', 'Close', {'id': tid})
+                        dir_cls = "g" if direction == "BUY" else "r"
+                        tp_status = (
+                            "TP2 Locked 🔒"
+                            if trade.get("tp2_hit")
+                            else ("TP1 Hit (BE) 🛡️" if trade.get("tp1_hit") else "Open (Waiting TP1)")
+                        )
+                        btn = _ctl_form("/close_trade", "Close", {"id": tid})
                         active_rows += (
-                            f"<tr><td>#{tid}</td><td><b>{trade['asset']}</b></td><td>{trade['direction']}</td>"
-                            f"<td>${trade['entry']:,.2f}</td><td>${curr:,.2f}</td><td>${trade['sl']:,.2f}</td>"
-                            f"<td>${trade.get('tp1', 0):,.2f} / ${trade.get('tp2', 0):,.2f} / ${trade.get('tp3', 0):,.2f}</td>"
-                            f"<td><b>{tp_status}</b></td>"
-                            f"<td class='{cls}'>${pnl:+,.2f} ({pnl_pct:+.2f}%)</td><td>{btn}</td></tr>"
+                            f"<tr><td>#{html.escape(str(tid))}</td>"
+                            f"<td><b>{html.escape(asset_sym)}</b></td>"
+                            f"<td class='{dir_cls}'><b>{html.escape(direction)}</b></td>"
+                            f"<td>${entry_px:,.2f}</td>"
+                            f"<td>${curr:,.2f}</td>"
+                            f"<td>${_to_float(trade.get('sl'), 0.0):,.2f}</td>"
+                            f"<td>${_to_float(trade.get('tp1'), 0.0):,.2f} / "
+                            f"${_to_float(trade.get('tp2'), 0.0):,.2f} / "
+                            f"${_to_float(trade.get('tp3'), 0.0):,.2f}</td>"
+                            f"<td><b>{html.escape(tp_status)}</b></td>"
+                            f"<td class='{cls}'>${pnl:+,.2f} ({pnl_pct:+.2f}%)</td>"
+                            f"<td>{btn}</td></tr>"
                         )
                 if not active_rows:
-                    active_rows = "<tr><td colspan='10' style='color:#777'>No active trades open right now</td></tr>"
+                    active_rows = "<tr><td colspan='10' style='color:#8b949e'>No active trades open right now</td></tr>"
 
-                observations = orchestrator.db.get_recent_observations(15)
+                observations = orchestrator.db.get_recent_observations(15) or []
                 obs_rows = ""
                 for obs in observations:
-                    st_cls = f"status-{obs['status'].replace(' ', '-')}"
+                    st_raw = str(obs.get("status") or "NO SETUP")
+                    st_cls = f"status-{st_raw.replace(' ', '-')}"
                     obs_rows += (
-                        f"<tr><td><b>{obs['asset']}</b></td><td>{obs['time']}</td><td>${(obs.get('price') or 0):,.2f}</td>"
-                        f"<td>{obs['direction']}</td><td><b>{obs['score']}</b></td>"
-                        f"<td class='{st_cls}'><b>{obs['status']}</b></td><td style='text-align:left'>{html.escape(obs['reason'][:95])}</td></tr>"
+                        f"<tr><td><b>{html.escape(str(obs.get('asset', '')))}</b></td>"
+                        f"<td>{html.escape(str(obs.get('time', '')))}</td>"
+                        f"<td>${_to_float(obs.get('price'), 0.0):,.2f}</td>"
+                        f"<td>{html.escape(str(obs.get('direction', '')))}</td>"
+                        f"<td><b>{html.escape(str(obs.get('score', 0)))}</b></td>"
+                        f"<td class='{st_cls}'><b>{html.escape(st_raw)}</b></td>"
+                        f"<td style='text-align:left'>{html.escape(str(obs.get('reason', ''))[:95])}</td></tr>"
                     )
                 if not obs_rows:
-                    obs_rows = "<tr><td colspan='7' style='color:#777'>Waiting for next 15m candle close evaluation...</td></tr>"
+                    obs_rows = "<tr><td colspan='7' style='color:#8b949e'>Waiting for next 15m candle close evaluation...</td></tr>"
 
-                radar = orchestrator.impulse.radar()
+                radar = orchestrator.impulse.radar() or {}
                 radar_rows = ""
                 for a_sym in Config.ASSETS:
-                    rr_ = radar.get(a_sym, {})
-                    s5_ = rr_.get("scan", {}).get("5m", {})
-                    s15_ = rr_.get("scan", {}).get("15m", {})
+                    rr_ = radar.get(a_sym, {}) or {}
+                    s5_ = (rr_.get("scan") or {}).get("5m", {}) or {}
+                    s15_ = (rr_.get("scan") or {}).get("15m", {}) or {}
                     act_ = rr_.get("active")
                     note_ = rr_.get("note")
-                    act_txt = (f"{act_['direction']} {act_['kind']} [{act_['stage']}] str {act_['strength']} ({act_['age_min']}m)"
-                               if act_ else "-")
-                    note_txt = html.escape(note_["text"]) if note_ else "-"
+                    act_txt = (
+                        f"{act_.get('direction')} {act_.get('kind')} [{act_.get('stage')}] "
+                        f"str {act_.get('strength')} ({act_.get('age_min')}m)"
+                        if isinstance(act_, dict)
+                        else "-"
+                    )
+                    note_txt = html.escape(str(note_.get("text"))) if isinstance(note_, dict) else "-"
                     radar_rows += (
-                        f"<tr><td><b>{a_sym}</b></td>"
-                        f"<td>{s5_.get('range_atr', '-')} / {s5_.get('vol_ratio', '-')}x</td>"
-                        f"<td>{s15_.get('range_atr', '-')} / {s15_.get('vol_ratio', '-')}x</td>"
-                        f"<td>{s15_.get('thrust_atr', '-')}</td><td>{act_txt}</td>"
-                        f"<td style='text-align:left'>{note_txt}</td></tr>")
+                        f"<tr><td><b>{html.escape(str(a_sym))}</b></td>"
+                        f"<td>{html.escape(str(s5_.get('range_atr', '-')))} / {html.escape(str(s5_.get('vol_ratio', '-')))}x</td>"
+                        f"<td>{html.escape(str(s15_.get('range_atr', '-')))} / {html.escape(str(s15_.get('vol_ratio', '-')))}x</td>"
+                        f"<td>{html.escape(str(s15_.get('thrust_atr', '-')))}</td>"
+                        f"<td>{html.escape(act_txt)}</td>"
+                        f"<td style='text-align:left'>{note_txt}</td></tr>"
+                    )
                 p15 = Config.IMPULSE_PARAMS[900]
                 p5 = Config.IMPULSE_PARAMS[300]
                 radar_html = (
                     "<h2>⚡ Impulse Radar (bot chup kyun hai?)</h2>"
-                    f"<div style='font-size:12px;color:#8b949e;margin-bottom:6px'>Trigger: 15m bar range &ge; {p15['range_mult']}x ATR "
+                    f"<div class='sub-note'>Trigger: 15m bar range &ge; {p15['range_mult']}x ATR "
                     f"(5m: {p5['range_mult']}x) + body &ge; {p15['body_ratio']} + volume &ge; {p15['vol_mult']}x ya breakout. "
                     f"Thrust: 4 bar ka net move &ge; {p15['thrust_mult']}x ATR.</div>"
                     "<div class='table-wrap'><table><tr><th>Asset</th><th>5m Range/ATR · Vol</th><th>15m Range/ATR · Vol</th>"
                     "<th>15m Thrust (ATR)</th><th>Active Impulse</th><th>Last Decision</th></tr>"
-                    f"{radar_rows}</table></div>")
+                    f"{radar_rows}</table></div>"
+                )
 
-                fun = orchestrator.db.get_rejection_funnel(24)
-                gate_rows = "".join(f"<tr><td style='text-align:left'>{html.escape(str(g['gate']))}</td><td>{g['count']}</td></tr>"
-                                    for g in fun.get("gates", [])) or "<tr><td colspan='2' style='color:#777'>No data yet</td></tr>"
-                reason_rows = "".join(f"<tr><td style='text-align:left'>{html.escape(str(r['reason']))}</td><td>{r['count']}</td></tr>"
-                                      for r in fun.get("reasons", [])) or "<tr><td colspan='2' style='color:#777'>No data yet</td></tr>"
+                fun = orchestrator.db.get_rejection_funnel(24) or {}
+                gate_rows = "".join(
+                    f"<tr><td style='text-align:left'>{html.escape(str(g.get('gate', '')))}</td><td>{_to_int(g.get('count'), 0)}</td></tr>"
+                    for g in (fun.get("gates") or [])
+                ) or "<tr><td colspan='2' style='color:#8b949e'>No data yet</td></tr>"
+                reason_rows = "".join(
+                    f"<tr><td style='text-align:left'>{html.escape(str(r.get('reason', '')))}</td><td>{_to_int(r.get('count'), 0)}</td></tr>"
+                    for r in (fun.get("reasons") or [])
+                ) or "<tr><td colspan='2' style='color:#8b949e'>No data yet</td></tr>"
                 funnel_html = (
                     "<h2>🧯 Signal Funnel (pichhle 24h: kaun sa gate sabse zyada rok raha hai)</h2>"
                     "<div class='two-col'>"
                     f"<div class='table-wrap'><table><tr><th>Gate</th><th>Count</th></tr>{gate_rows}</table></div>"
                     f"<div class='table-wrap'><table><tr><th>Top Reasons</th><th>Count</th></tr>{reason_rows}</table></div>"
-                    "</div>")
+                    "</div>"
+                )
 
-                page = f"""<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AlphaBot v11.0 PRO</title><meta http-equiv="refresh" content="15">
+                pnl_cls = "g" if total_pnl >= 0 else "r"
+                ratio_sum = win_pct + loss_pct
+                win_bar_w = (win_pct / ratio_sum * 100.0) if ratio_sum > 0 else 50.0
+                loss_bar_w = (loss_pct / ratio_sum * 100.0) if ratio_sum > 0 else 50.0
+                cvd_badge_cls = "pill-ok" if non_zero_cvd_assets > 0 else "pill-warn"
+                cvd_badge_txt = f"📊 CVD Active: {non_zero_cvd_assets}/{len(Config.ASSETS)}"
+
+                page = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AlphaBot v11.0 PRO · AI Command Deck</title>
+<meta http-equiv="refresh" content="15">
 <style>
-body{{font-family:'Segoe UI',Roboto,Arial,sans-serif;background:#0b0e14;color:#e6edf3;margin:0;padding:14px}}
-.header{{display:flex;justify-content:space-between;align-items:center;background:#161b22;padding:14px 18px;border-radius:10px;border:1px solid #30363d;margin-bottom:14px;flex-wrap:wrap;gap:8px}}
-.header h1{{margin:0;font-size:19px;color:#58a6ff}}
-.stats-bar{{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;margin-bottom:16px}}
-.stat-box{{background:#161b22;border:1px solid #30363d;padding:11px;border-radius:8px;text-align:center}}
-.stat-box .val{{font-size:19px;font-weight:bold;color:#fff;margin-top:4px}}
-.cards{{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px;margin-bottom:18px}}
-.card{{background:#161b22;border:1px solid #30363d;border-radius:10px;padding:14px}}
-.card-title{{font-size:17px;font-weight:bold;display:flex;justify-content:space-between;border-bottom:1px solid #21262d;padding-bottom:8px;margin-bottom:10px}}
-.price{{color:#3fb950}}
-.metrics-grid{{display:grid;grid-template-columns:1fr 1fr;gap:6px;font-size:12.5px;color:#8b949e}}
+*{{box-sizing:border-box}}
+body{{font-family:'Segoe UI',Roboto,Arial,sans-serif;background:radial-gradient(circle at 15% 0%,#152238 0%,#0b0e14 48%,#07090e 100%);color:#e6edf3;margin:0;padding:14px}}
+.header{{display:flex;justify-content:space-between;align-items:center;background:linear-gradient(135deg,rgba(22,27,34,.96),rgba(28,36,51,.96));padding:14px 18px;border-radius:14px;border:1px solid #30363d;margin-bottom:10px;flex-wrap:wrap;gap:10px;box-shadow:0 10px 26px rgba(0,0,0,.35)}}
+.header h1{{margin:0;font-size:19px;color:#79c0ff;letter-spacing:.2px}}
+.meta-bar{{font-size:12.5px;display:flex;align-items:center;flex-wrap:wrap;gap:8px}}
+.ai-strip{{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;background:rgba(13,17,23,.82);border:1px solid #21262d;border-radius:10px;padding:8px 14px;margin-bottom:14px;font-size:12px;color:#8b949e}}
+.ai-strip b{{color:#e6edf3;font-variant-numeric:tabular-nums}}
+.pill{{display:inline-block;padding:3px 9px;border-radius:999px;font-size:11.5px;font-weight:600}}
+.pill-ok{{background:rgba(63,185,80,.14);color:#3fb950;border:1px solid rgba(63,185,80,.35)}}
+.pill-bad{{background:rgba(248,81,73,.14);color:#ff7b72;border:1px solid rgba(248,81,73,.35)}}
+.pill-warn{{background:rgba(210,153,34,.14);color:#e3b341;border:1px solid rgba(210,153,34,.35)}}
+.stats-bar{{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:10px}}
+.stat-box{{background:linear-gradient(180deg,#161b22 0%,#12161f 100%);border:1px solid #30363d;padding:12px 10px;border-radius:12px;text-align:center;transition:transform .15s ease,border-color .15s ease}}
+.stat-box:hover{{transform:translateY(-2px);border-color:#58a6ff}}
+.stat-box .lbl{{font-size:12px;color:#8b949e}}
+.stat-box .val{{font-size:18px;font-weight:700;color:#fff;margin-top:5px;font-variant-numeric:tabular-nums}}
+.stat-box .sub{{font-size:11.5px;margin-top:3px;color:#8b949e;font-variant-numeric:tabular-nums}}
+.split-wrap{{background:#161b22;border:1px solid #30363d;border-radius:10px;padding:9px 12px;margin-bottom:16px}}
+.split-labels{{display:flex;justify-content:space-between;font-size:12px;margin-bottom:6px;font-variant-numeric:tabular-nums}}
+.split-track{{height:8px;border-radius:999px;background:#21262d;overflow:hidden;display:flex}}
+.split-win{{background:linear-gradient(90deg,#2ea043,#3fb950);height:100%}}
+.split-loss{{background:linear-gradient(90deg,#f85149,#da3633);height:100%}}
+.cards{{display:grid;grid-template-columns:repeat(auto-fit,minmax(285px,1fr));gap:12px;margin-bottom:18px}}
+.card{{background:linear-gradient(180deg,#161b22 0%,#121722 100%);border:1px solid #30363d;border-radius:12px;padding:14px;box-shadow:0 6px 16px rgba(0,0,0,.25)}}
+.card:hover{{border-color:#484f58}}
+.card-title{{font-size:16.5px;font-weight:700;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #21262d;padding-bottom:8px;margin-bottom:10px}}
+.price{{color:#3fb950;font-variant-numeric:tabular-nums}}
+.metrics-grid{{display:grid;grid-template-columns:1fr 1fr;gap:7px 10px;font-size:12.5px;color:#8b949e;font-variant-numeric:tabular-nums}}
 .metrics-grid b{{color:#e6edf3}}
-.badge-bull{{color:#3fb950;font-weight:bold}} .badge-bear{{color:#f85149;font-weight:bold}}
-h2{{font-size:15.5px;color:#58a6ff;margin:16px 0 8px}}
-.table-wrap{{overflow-x:auto;background:#161b22;border:1px solid #30363d;border-radius:8px;margin-bottom:16px}}
-table{{border-collapse:collapse;width:100%;font-size:12.5px}}
+.badge-bull{{color:#3fb950;font-weight:700}}
+.badge-bear{{color:#f85149;font-weight:700}}
+h2{{font-size:15.5px;color:#79c0ff;margin:18px 0 8px}}
+.sub-note{{font-size:12px;color:#8b949e;margin-bottom:7px}}
+.table-wrap{{overflow-x:auto;background:#161b22;border:1px solid #30363d;border-radius:12px;margin-bottom:16px}}
+table{{border-collapse:collapse;width:100%;font-size:12.5px;font-variant-numeric:tabular-nums}}
 th,td{{border-bottom:1px solid #21262d;padding:8px 9px;text-align:center}}
-th{{background:#21262d;color:#8b949e;font-weight:600}}
-.g{{color:#3fb950;font-weight:bold}} .r{{color:#f85149;font-weight:bold}}
-.btn{{background:#da3633;color:#fff;padding:3px 9px;text-decoration:none;border-radius:4px;font-size:11.5px;font-weight:bold}}
-.status-REJECTED{{color:#f85149}} .status-NO-SETUP{{color:#8b949e}} .status-WATCH{{color:#d29922}}
-.status-VALID{{color:#3fb950}} .status-HIGH{{color:#58a6ff}} .status-EXTREME{{color:#bc8cff}}
-.links a{{color:#58a6ff;margin-right:15px;text-decoration:none;font-size:13px}}
+th{{background:#21262d;color:#9da7b3;font-weight:600}}
+tr:hover td{{background:rgba(177,186,196,.03)}}
+.g{{color:#3fb950;font-weight:700}}
+.r{{color:#f85149;font-weight:700}}
+.btn{{background:#da3633;color:#fff;padding:4px 10px;text-decoration:none;border-radius:5px;font-size:11.5px;font-weight:700}}
+.btn:hover{{background:#f85149}}
+.status-REJECTED{{color:#f85149}}
+.status-NO-SETUP{{color:#8b949e}}
+.status-WATCH{{color:#d29922}}
+.status-VALID{{color:#3fb950}}
+.status-HIGH{{color:#58a6ff}}
+.status-EXTREME{{color:#bc8cff}}
+.links{{display:flex;flex-wrap:wrap;gap:12px;padding:12px 14px;background:#161b22;border:1px solid #30363d;border-radius:12px}}
+.links a{{color:#58a6ff;text-decoration:none;font-size:13px;font-weight:500}}
+.links a:hover{{text-decoration:underline}}
 .two-col{{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}}
-</style></head><body>
+</style>
+</head>
+<body>
 <div class="header">
-  <h1>🏛️ AlphaBot v11.0 PRO – SMC + Scale-Out + CB Shield</h1>
-  <div style="font-size:13px">🟢 <b>Online ({uptime_str})</b> | 🕒 IST: <b>{session_name}</b> | {cb_status} | 😨 F&G: <b>{orchestrator.news.fear_greed}</b></div>
+  <h1>🤖 AlphaBot v11.0 PRO · AI Command Deck</h1>
+  <div class="meta-bar">
+    <span class="pill pill-ok">🟢 Online ({html.escape(uptime_str)})</span>
+    <span>🕒 IST: <b>{html.escape(session_name)}</b></span>
+    <span>{cb_status}</span>
+    <span>😨 F&amp;G: <b>{html.escape(str(fg_val))}</b></span>
+  </div>
 </div>
+
+<div class="ai-strip">
+  <div>⚡ Engine Telemetry: <b>Active {active_count}</b> · <b>5m Queue {pending_count}</b> · <b>Assets {len(Config.ASSETS)}</b></div>
+  <div><span class="pill {cvd_badge_cls}">{html.escape(cvd_badge_txt)}</span> · Auto-Sync: <b>15s</b></div>
+</div>
+
 <div class="stats-bar">
-  <div class="stat-box"><div>Accepted Signals</div><div class="val g">{mem.get("accepted_signals_count", 0)}</div></div>
-  <div class="stat-box"><div>Filtered / Rejected</div><div class="val r">{mem.get("rejected_signals_count", 0)}</div></div>
-  <div class="stat-box"><div>Closed Trades (W/L)</div><div class="val">{mem.get("total_trades_closed", 0)} ({mem.get("total_wins", 0)}W / {mem.get("total_losses", 0)}L)</div></div>
-  <div class="stat-box"><div>Win Rate</div><div class="val g">{perf.get('win_rate', 0):.1%}</div></div>
-  <div class="stat-box"><div>Cumulative Move (PnL)</div><div class="val {'g' if mem.get('total_pnl', 0) >= 0 else 'r'}">${mem.get('total_pnl', 0.0):+,.2f}</div></div>
+  <div class="stat-box">
+    <div class="lbl">Accepted Signals</div>
+    <div class="val g">{accepted_cnt}</div>
+    <div class="sub">Approved setups</div>
+  </div>
+  <div class="stat-box">
+    <div class="lbl">Filtered / Rejected</div>
+    <div class="val r">{rejected_cnt}</div>
+    <div class="sub">Screened out</div>
+  </div>
+  <div class="stat-box">
+    <div class="lbl">Profit (Wins)</div>
+    <div class="val g">{win_pct:.1f}%</div>
+    <div class="sub g">{wins} Wins</div>
+  </div>
+  <div class="stat-box">
+    <div class="lbl">Loss (Losses)</div>
+    <div class="val r">{loss_pct:.1f}%</div>
+    <div class="sub r">{losses} Losses</div>
+  </div>
+  <div class="stat-box">
+    <div class="lbl">Closed Trades</div>
+    <div class="val">{closed_total}</div>
+    <div class="sub">{wins}W / {losses}L</div>
+  </div>
+  <div class="stat-box">
+    <div class="lbl">Cumulative Move (PnL)</div>
+    <div class="val {pnl_cls}">${total_pnl:+,.2f}</div>
+    <div class="sub">Net realized</div>
+  </div>
 </div>
+
+<div class="split-wrap">
+  <div class="split-labels">
+    <span class="g">Profit Ratio: {win_pct:.1f}% ({wins}W)</span>
+    <span class="r">Loss Ratio: {loss_pct:.1f}% ({losses}L)</span>
+  </div>
+  <div class="split-track">
+    <div class="split-win" style="width:{win_bar_w:.1f}%"></div>
+    <div class="split-loss" style="width:{loss_bar_w:.1f}%"></div>
+  </div>
+</div>
+
 <div class="cards">{asset_cards_html}</div>
 {radar_html}{funnel_html}
+
 <h2>⏳ 5m Pending Verification Queue (+ OrderBook Wall Check)</h2>
 <div class="table-wrap"><table><tr><th>Asset</th><th>Direction</th><th>Trigger Price</th><th>Score</th><th>Tier</th><th>Status</th></tr>{pending_rows}</table></div>
+
 <h2>⚡ Active Open Trades (3-Tier Scale-Out: TP1 / TP2 / TP3)</h2>
 <div class="table-wrap"><table><tr><th>ID</th><th>Asset</th><th>Dir</th><th>Entry</th><th>Current</th><th>SL</th><th>TP1 / TP2 / TP3</th><th>Scale-Out Stage</th><th>Unrealized</th><th>Action</th></tr>{active_rows}</table></div>
+
 <h2>📋 Latest 15m Signal Evaluations</h2>
 <div class="table-wrap"><table><tr><th>Asset</th><th>Time (UTC)</th><th>Price</th><th>Dir</th><th>Score</th><th>Status</th><th>Institutional Layer Breakdown</th></tr>{obs_rows}</table></div>
+
 <div class="links">
   <a href="/observations" target="_blank">📄 View Observations JSON</a>
   <a href="/rejections" target="_blank">📄 View Rejections JSON</a>
@@ -4562,13 +4779,16 @@ th{{background:#21262d;color:#8b949e;font-weight:600}}
   <a href="/backtest?symbol=BTCUSDT&days=180" target="_blank">🧪 Run Backtest (BTC 180d)</a>
   <a href="/backtest/result" target="_blank">📈 Backtest Result</a>
 </div>
-</body></html>"""
-                self.wfile.write(page.encode())
-            else:
+</body>
+</html>"""
+                body = page.encode("utf-8")
                 self.send_response(200)
-                self.send_header("Content-type", "application/json")
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(json.dumps({"status": "online", "version": "11.0-PRO"}).encode())
+                self.wfile.write(body)
+            else:
+                self._json({"status": "online", "version": "11.0-PRO"}, 200)
 
         def do_HEAD(self):
             self.send_response(200)
@@ -4577,7 +4797,15 @@ th{{background:#21262d;color:#8b949e;font-weight:600}}
     httpd = ThreadingHTTPServer(("0.0.0.0", port), H)
     httpd.daemon_threads = True
     logger.info(f"🌐 Health & Dashboard server listening on port {port}")
-    httpd.serve_forever()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        logger.info("🛑 Health server stopped by user.")
+    finally:
+        try:
+            httpd.server_close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
@@ -4588,3 +4816,5 @@ if __name__ == "__main__":
     else:
         bot = AIOrchestrator()
         bot.run()
+
+
