@@ -4233,6 +4233,17 @@ class AIOrchestrator:
                                      status="REJECTED", direction=direction)
                 self.memory.update_state({"rejected_signals_count": 1})
                 return
+
+            heat_ok, heat_pct, heat_reason = self._portfolio_check(direction, new_risk_usd=sizing.get("risk_usd", 0.0))
+            if not heat_ok:
+                self.db.log_rejected(asset, price, score, f"Portfolio {heat_reason} (open heat {heat_pct}%)",
+                                     self.asset_state[asset]["volatility"],
+                                     breakdown.get("Regime", "V10_INST"),
+                                     "PortfolioHeat", score_breakdown=json.dumps(breakdown),
+                                     status="REJECTED", direction=direction)
+                self.memory.update_state({"rejected_signals_count": 1})
+                return
+
             trade_id = self.db.generate_trade_id()
             token = f"V10-{asset}-{int(time.time()*1000)}"
 
@@ -4252,12 +4263,17 @@ class AIOrchestrator:
                 'dynamic_min_sqs': Config.MIN_SCORE_FOR_SIGNAL,
                 'signal_type': 'V10_INST', 'signal_token': token,
                 'trade_id': trade_id, 'score_breakdown': json.dumps(breakdown),
-                'quantity': sizing["quantity"], 'risk_usd': sizing["risk_usd"]
+                'quantity': sizing["quantity"], 'risk_usd': sizing["risk_usd"],
+                'notional': sizing.get("notional", 0.0),
+                'size_note': sizing.get("size_note", "")
             }
 
             self.pending_queue.add_signal(signal)
             self.memory.update_state({"total_signals_generated": 1})
-            logger.info(f"⏳ Added to 5m Verification Queue: {asset} {direction} @ {price:.2f} | Score: {score} ({status})")
+            logger.info(
+                f"⏳ Added to 5m Verification Queue: {asset} {direction} @ {price:.2f} | "
+                f"Score: {score} ({status}) | Qty: {sizing['quantity']} | Risk: ${sizing['risk_usd']}"
+            )
 
     def _active_snapshot(self):
         with self.trade_lock:
@@ -4271,18 +4287,27 @@ class AIOrchestrator:
     def _size_signal(self, asset, direction, entry, sl, score, htf_trend, counter_trend=None):
         try:
             atr_1h = self.topology.get_atr(asset, period=14, tf=3600)
-            vol_ratio = PositionSizingEngine.vol_ratio_from_candles(self.topology.get_completed(asset, 900))
+            candles_15m = self.topology.get_completed(asset, 900) or []
+            vol_ratio = PositionSizingEngine.vol_ratio_from_candles(candles_15m)
             open_risk = self.sizing_engine.open_risk(self._active_snapshot().values())
             return self.sizing_engine.calculate(
-                entry, sl, symbol=asset, quality_score=score, direction=direction,
-                htf_trend=htf_trend, atr=atr_1h, vol_ratio=vol_ratio,
-                open_risk_usd=open_risk, counter_trend=counter_trend)
+                entry=entry,
+                sl=sl,
+                symbol=asset,
+                quality_score=score,
+                direction=direction,
+                htf_trend=htf_trend,
+                atr=atr_1h,
+                vol_ratio=vol_ratio,
+                open_risk_usd=open_risk,
+                counter_trend=counter_trend,
+            )
         except Exception as e:
-            logger.error(f"Sizing error {asset}: {e}", exc_info=True)
-            return PositionSizingEngine._skip_result(f"SizingError: {e}")
+            logger.error(f"Sizing error [{asset}]: {e}", exc_info=True)
+            return PositionSizingEngine._skip_result(f"SizingError: {e}", entry=entry)
 
     def _log_fast_reject(self, asset, price, direction, reason, gate, strength, extra=None):
-        """Impulse mila par kisi gate ne roka: dashboard funnel ke liye ek baar log karo."""
+        """Impulse mode par kisi gate ne roka: dashboard funnel ke liye ek baar log karo."""
         if not self.impulse.log_gate_once(asset, gate):
             return
         try:
@@ -4294,10 +4319,10 @@ class AIOrchestrator:
             )
             self.memory.update_state({"rejected_signals_count": 1})
         except Exception as e:
-            logger.error(f"fast reject log error: {e}")
+            logger.error(f"Fast reject log error: {e}")
 
     def _run_fast_track(self, asset, price):
-        """5m candle close par: impulse scan -> entry decision -> gates -> signal (5m queue bypass)."""
+        """5m candle close par Impulse scan -> entry decision -> gates -> signal (5m queue bypass)."""
         if not Config.FAST_TRACK_ENABLED:
             return
         try:
@@ -4313,56 +4338,62 @@ class AIOrchestrator:
             daily_active, _ = self.is_daily_cb_active()
             weekly_active, _ = self.is_weekly_cb_active()
             if mcb_active or daily_active or weekly_active:
-                self.impulse._note(asset, "Circuit breaker active: fast-track paused")
+                self.impulse.note(asset, "Circuit breaker active: fast-track paused")
                 return
 
             dec = self.impulse.decide_entry(asset, price)
             if not dec:
                 return
+
             direction = dec.get("direction") or (dec.get("imp") or {}).get("direction")
             strength = (dec.get("imp") or {}).get("strength", 0)
             if not dec.get("ok"):
                 self._log_fast_reject(asset, price, direction, dec.get("reason", "blocked"),
-                                      dec.get("gate", "ImpulseGate"), strength)
+                                       dec.get("gate", "ImpulseGate"), strength)
                 return
 
             if not self._signal_limit_ok():
                 self._log_fast_reject(asset, price, direction, "Global daily limit reached", "DailyLimit", strength)
                 return
+
             since_last = time.time() - self.asset_last_signal.get(asset, 0)
             if since_last < Config.FAST_ASSET_COOLDOWN_SECONDS:
                 self._log_fast_reject(asset, price, direction,
-                                      f"Asset cooldown ({int(Config.FAST_ASSET_COOLDOWN_SECONDS / 60)}m)",
-                                      "Cooldown", strength)
+                                       f"Asset cooldown ({int(Config.FAST_ASSET_COOLDOWN_SECONDS / 60)}m)",
+                                       "Cooldown", strength)
                 return
+
             corr_ok, corr_reason = self._correlation_shield_ok(asset, direction)
             if not corr_ok:
                 self._log_fast_reject(asset, price, direction, corr_reason, "CorrelationShield", strength)
                 return
+
             heat_ok, heat_pct, heat_reason = self._portfolio_check(direction)
             if not heat_ok:
                 self._log_fast_reject(asset, price, direction,
-                                      f"Portfolio {heat_reason} (open heat {heat_pct}%)",
-                                      "PortfolioHeat", strength)
+                                       f"Portfolio {heat_reason} (open heat {heat_pct}%)",
+                                       "PortfolioHeat", strength)
                 return
 
             sizing = self._size_signal(asset, direction, price, dec["sl"], strength,
                                        self.asset_state[asset]["htf_trend"], counter_trend=dec.get("counter"))
             if sizing.get("skipped"):
                 self._log_fast_reject(asset, price, direction, f"Sizing: {sizing.get('skip_reason')}",
-                                      "Sizing", strength)
+                                       "Sizing", strength)
                 return
-            heat_ok, heat_pct, heat_reason = self._portfolio_check(direction, new_risk_usd=sizing["risk_usd"])
+
+            heat_ok, heat_pct, heat_reason = self._portfolio_check(direction, new_risk_usd=sizing.get("risk_usd", 0.0))
             if not heat_ok:
-                self._log_fast_reject(asset, price, direction, f"Portfolio {heat_reason} (open heat {heat_pct}%)",
-                                      "PortfolioHeat", strength)
+                self._log_fast_reject(asset, price, direction,
+                                       f"Portfolio {heat_reason} (open heat {heat_pct}%)",
+                                       "PortfolioHeat", strength)
                 return
 
             score = int(round(strength))
             tier = "EXTREME" if score >= 80 else ("HIGH" if score >= 65 else "VALID")
             token = f"V11-{asset}-{int(time.time() * 1000)}"
             trade_id = self.db.generate_trade_id()
-            logic = (f"{dec['kind']} {dec['mode']} | str:{score} | HTF:{dec['bias']:+d}"
+            logic = (f"{dec['kind']} {dec['mode']} | str:{score} | HTF:{dec['bias']}={dec['b']}"
                      f"{' counter-trend' if dec['counter'] else ''} | ATR15:{dec['atr']:.2f}")
             breakdown = {"Regime": "IMPULSE", "Kind": dec["kind"], "Mode": dec["mode"],
                          "Strength": score, "HTFBias": dec["bias"], "CounterTrend": dec["counter"],
@@ -4374,7 +4405,7 @@ class AIOrchestrator:
                 'patterns': {dec['kind']: 1}, 'logic': logic,
                 'news': self.news.last_news.get('title', '')[:100],
                 'volatility': self.asset_state[asset]["volatility"],
-                'regime': 'IMPULSE', 'htf_trend': self.asset_state[asset]["htf_trend"],
+                'regime': "IMPULSE", 'htf_trend': self.asset_state[asset]["htf_trend"],
                 'news_score': self.asset_state[asset]["news_sentiment"],
                 'score': score, 'confidence': tier,
                 'dynamic_min_sqs': int(Config.IMPULSE_MIN_STRENGTH),
@@ -4382,6 +4413,7 @@ class AIOrchestrator:
                 'score_breakdown': json.dumps(breakdown),
                 'quantity': sizing["quantity"], 'risk_usd': sizing["risk_usd"],
                 'risk_inr': sizing.get("risk_inr", 0.0), 'size_note': sizing.get("size_note", ""),
+                'notional': sizing.get("notional", 0.0),
                 'fast_track': True, 'runner': True,
             }
             self.impulse.mark_fired(asset)
@@ -4390,10 +4422,10 @@ class AIOrchestrator:
                 asset=asset, price=price, direction=direction, score=score, status="IMPULSE",
                 reason=logic, breakdown=breakdown, volatility=self.asset_state[asset]["volatility"]
             )
-            logger.info(f"🚀 FAST-TRACK SIGNAL: {asset} {direction} @ {price:.2f} | {logic}")
+            logger.info(f"⚡ FAST-TRACK SIGNAL: {asset} {direction} @ {price:.2f} | {logic}")
             self._send_final_signal(signal)
         except Exception as e:
-            logger.error(f"Fast-track error {asset}: {e}", exc_info=True)
+            logger.error(f"Fast-track error [{asset}]: {e}", exc_info=True)
 
     def run_impulse_backtest(self, symbol: str, days: int) -> bool:
         """Background thread mein backtest (ek samay par sirf ek)."""
@@ -4424,7 +4456,7 @@ class AIOrchestrator:
             if signal.get('fast_track'):
                 sl, tp1, tp2, tp3 = signal['sl'], signal['tp1'], signal['tp2'], signal['tp3']
                 risk = abs(price - sl)
-                rr = float(signal.get('rr') or Config.IMPULSE_TP3_RR)
+                rr = float(signal.get('rr') or Config.IMPULSE_TP2_RR)
             else:
                 atr = self.topology.get_atr(asset, period=14, tf=900) or (price * 0.008)
                 sl, tp1, tp2, tp3, risk, rr = self.dynamic_sl.calculate(asset, direction, price, atr)
@@ -4443,7 +4475,7 @@ class AIOrchestrator:
             st = signal.get('signal_type', 'V10_INST')
             token = signal.get('signal_token')
             trade_id = signal.get('trade_id') or self.db.generate_trade_id()
-            pattern_name = list(patterns.keys())[0] if patterns else "smc_flow"
+            pattern_name = list(patterns.keys())[0] if patterns else "raw_flow"
             total_score = signal.get('score', 0)
             confidence = signal.get('confidence', 'HIGH')
             breakdown = signal.get('score_breakdown', '')
@@ -4459,12 +4491,12 @@ class AIOrchestrator:
                                          f"Sizing(final): {sizing_now.get('skip_reason')}", volatility, regime,
                                          "Sizing", status="REJECTED", direction=direction)
                     self.memory.update_state({"rejected_signals_count": 1})
-                    logger.info(f"⛔ {asset} {direction} skipped at final sizing: {sizing_now.get('skip_reason')}")
+                    logger.info(f"⏭️ {asset} ({direction}) skipped at final sizing: {sizing_now.get('skip_reason')}")
                     return
                 qty = sizing_now.get('quantity', qty)
                 risk_usd = sizing_now.get('risk_usd', risk_usd)
                 risk_inr = sizing_now.get('risk_inr', risk_inr)
-                size_note = sizing_now.get('size_note', '')
+                size_note = sizing_now.get('size_note', size_note)
                 heat_ok, heat_pct, heat_reason = self._portfolio_check(direction, new_risk_usd=risk_usd)
                 if not heat_ok:
                     self.db.log_rejected(asset, price, signal.get('score', 0),
@@ -4510,8 +4542,9 @@ class AIOrchestrator:
                     'quantity': qty, 'risk_usd': risk_usd,
                     'runner': runner, 'tp3_hit': False
                 }
+
             self.memory.update_state({"accepted_signals_count": 1})
-            logger.info(f"✅ FINAL v10 SIGNAL FIRED: {asset} {direction} @ {price:.2f} | TP1:{tp1:.2f} TP2:{tp2:.2f} TP3:{tp3:.2f}")
+            logger.info(f"🚀 FINAL V10 SIGNAL FIRED: {asset} {direction} @ {price:.2f} | TP1:{tp1:.2f} TP2:{tp2:.2f} TP3:{tp3:.2f}")
         except Exception as e:
             logger.error(f"Error sending final signal: {e}", exc_info=True)
 
@@ -4559,7 +4592,7 @@ class AIOrchestrator:
                                 trade['sl'] = struct_sl
 
                 if trade.get('runner'):
-                    if not trade.get('tp3_hit') and ((d == 'BUY' and price >= tp3) or (d == 'SELL' and price <= tp3)):
+                    if not trade.get('tp3_hit', False) and ((d == 'BUY' and price >= tp3) or (d == 'SELL' and price <= tp3)):
                         trade['tp3_hit'] = True
                         self.telegram.fire_partial_tp(tid, asset, d, "TP3 Reached (Runner Trailing Tight)", price, trade['sl'])
                     if trade.get('tp1_hit'):
@@ -4577,20 +4610,20 @@ class AIOrchestrator:
                 if d == 'BUY':
                     if price <= trade['sl']:
                         raw_move = price - entry
-                        reason = "TP2 Trail Hit (Profit)" if trade.get('tp2_hit') else ("TP1 Breakeven Exit (Win)" if trade.get('tp1_hit') else "SL Hit")
+                        reason = "TP2 Trail Hit (Profit)" if trade.get('tp2_hit') else ("TP1 Breakeven Exit (Win)" if trade.get('tp1_hit') else "Stop Loss Hit")
                         to_close.append((tid, price, raw_move, reason))
                     elif price >= tp3 and not trade.get('runner'):
-                        to_close.append((tid, price, price - entry, "TP3 Moon Target Hit 🚀"))
+                        to_close.append((tid, price, price - entry, "TP3 Moon Target Hit"))
                 else:
                     if price >= trade['sl']:
                         raw_move = entry - price
-                        reason = "TP2 Trail Hit (Profit)" if trade.get('tp2_hit') else ("TP1 Breakeven Exit (Win)" if trade.get('tp1_hit') else "SL Hit")
+                        reason = "TP2 Trail Hit (Profit)" if trade.get('tp2_hit') else ("TP1 Breakeven Exit (Win)" if trade.get('tp1_hit') else "Stop Loss Hit")
                         to_close.append((tid, price, raw_move, reason))
                     elif price <= tp3 and not trade.get('runner'):
-                        to_close.append((tid, price, entry - price, "TP3 Moon Target Hit 🚀"))
+                        to_close.append((tid, price, entry - price, "TP3 Moon Target Hit"))
 
-            for tid, exit_p, raw_move, reason in to_close:
-                self._close_trade(tid, exit_p, raw_move, reason)
+        for tid, exit_p, raw_move, reason in to_close:
+            self._close_trade(tid, exit_p, raw_move, reason)
 
     def _close_trade(self, tid, price, raw_move, reason=""):
         trade = self.active_trades.pop(tid, None)
@@ -4618,7 +4651,7 @@ class AIOrchestrator:
 
         slippage = abs(entry) * Config.SLIPPAGE_PCT
         if weighted_move > 0:
-            weighted_move = max(0, weighted_move - slippage)
+            weighted_move = max(0.0, weighted_move - slippage)
         else:
             weighted_move -= slippage
 
@@ -4627,10 +4660,10 @@ class AIOrchestrator:
         self.db.close_trade(tid, price, pnl, reason)
         self.mongo.close_trade_mongo(tid, price, pnl, reason)
         self.telegram.fire_trade_close(tid, asset, entry, price, pnl, reason, entry_time)
-        logger.info(f"Trade #{tid} ({asset}) closed @ {price:.2f} | Qty: {qty} | PnL: ${pnl:+.2f} | Reason: {reason}")
+        logger.info(f"🏁 Trade #{tid} ({asset}) closed @ {price:.2f} | Qty: {qty} | PnL: {pnl:+.2f} | Reason: {reason}")
 
         mem = self.memory.get_or_create_state()
-        conse_losses = int(mem.get("consecutive_losses", 0))
+        consec_losses = int(mem.get("consecutive_losses", 0))
         updates = {"total_trades_closed": 1, "total_pnl": float(pnl)}
 
         if pnl > 0:
@@ -4638,16 +4671,16 @@ class AIOrchestrator:
             updates["consecutive_losses"] = 0
         elif pnl < 0:
             updates["total_losses"] = 1
-            conse_losses += 1
-            updates["consecutive_losses"] = conse_losses
+            consec_losses += 1
+            updates["consecutive_losses"] = consec_losses
 
-        if conse_losses >= Config.MCB_MAX_CONSECUTIVE_LOSSES:
+        if consec_losses >= Config.MCB_MAX_CONSECUTIVE_LOSSES:
             until_ts = int(time.time()) + Config.MCB_COOLDOWN_SECONDS
             updates["mcb_until_ts"] = until_ts
             self.pending_queue.clear_all("MCB Activated")
             self.telegram.fire_cb_alert("MCB (3 Consecutive Losses)", Config.MCB_COOLDOWN_SECONDS // 60)
 
-        self.memory.update_state(updates, absolute_keys=("consecutive_losses", "mcb_until_ts"))
+        self.memory.update_state(updates, absolute_keys={"consecutive_losses", "mcb_until_ts"})
         self.sizing_engine.invalidate_cache()
 
         daily_balance = float(mem.get("daily_start_balance", Config.ACCOUNT_BALANCE_USD))
@@ -4659,13 +4692,13 @@ class AIOrchestrator:
 
         if daily_loss_pct >= Config.DAILY_LOSS_LIMIT_PCT:
             until_ts = int(time.time()) + Config.DAILY_LOSS_PAUSE_SECONDS
-            self.memory.update_state({"daily_cb_until_ts": until_ts}, absolute_keys=("daily_cb_until_ts",))
+            self.memory.update_state({"daily_cb_until_ts": until_ts}, absolute_keys={"daily_cb_until_ts"})
             self.pending_queue.clear_all("Daily CB Activated")
             self.telegram.fire_cb_alert("Daily Loss Limit Hit", Config.DAILY_LOSS_PAUSE_SECONDS // 60)
 
         if weekly_loss_pct >= Config.WEEKLY_LOSS_LIMIT_PCT:
             until_ts = int(time.time()) + Config.WEEKLY_LOSS_PAUSE_SECONDS
-            self.memory.update_state({"weekly_cb_until_ts": until_ts}, absolute_keys=("weekly_cb_until_ts",))
+            self.memory.update_state({"weekly_cb_until_ts": until_ts}, absolute_keys={"weekly_cb_until_ts"})
             self.pending_queue.clear_all("Weekly CB Activated")
             self.telegram.fire_cb_alert("Weekly Loss Limit Hit", Config.WEEKLY_LOSS_PAUSE_SECONDS // 60)
 
@@ -4673,17 +4706,17 @@ class AIOrchestrator:
         try:
             with self.topology.lock:
                 c15_all = self.topology.get_completed(asset, 900)
-                c15 = [c["close"] for c in c15_all][-150:]
+                c15 = [c['close'] for c in c15_all][-150:]
                 if len(c15) >= 50:
                     e20, e50 = self.topology._ema(c15, 20), self.topology._ema(c15, 50)
                     if e20 and e50:
                         self.asset_state[asset]["trend"] = "BULLISH" if e20[-1] > e50[-1] else "BEARISH"
-                    self.asset_state[asset]["rsi"] = self.topology._calc_rsi(c15, 14)
-                    self.asset_state[asset]["adx"] = self.topology.get_adx(asset, 900)
-                    p_change = c15_all[-1]["close"] - c15_all[-1]["open"]
-                    _, q_label = self.signal_engine.get_oi_quadrant(asset, p_change)
-                    self.asset_state[asset]["oi_quadrant"] = q_label
-                c1h = [c["close"] for c in self.topology.get_completed(asset, 3600)][-150:]
+                self.asset_state[asset]["rsi"] = self.topology._calc_rsi(c15, 14)
+                self.asset_state[asset]["adx"] = self.topology.get_adx(asset, 900)
+                p_change = c15_all[-1]['close'] - c15_all[-1]['open']
+                _, q_label = self.signal_engine.get_oi_quadrant(asset, p_change)
+                self.asset_state[asset]["oi_quadrant"] = q_label
+                c1h = [c['close'] for c in self.topology.get_completed(asset, 3600)][-150:]
                 if len(c1h) >= 50:
                     e20_1h, e50_1h = self.topology._ema(c1h, 20), self.topology._ema(c1h, 50)
                     if e20_1h and e50_1h:
@@ -4728,7 +4761,7 @@ class AIOrchestrator:
         self.stream = BinancePublicStream(self._on_price)
         self.stream.start()
         self.telegram.send_message(
-            "🏛️ <b>AlphaBot v11.0 PRO Online</b>\n"
+            "<b>AlphaBot v11.0 PRO Online</b>\n"
             "✅ Backtest + Position Sizing + Daily/Weekly CB Active\n"
             "✅ OI 4-Quadrant + Funding + TP1/TP2/TP3 Scale-Out Active\n"
             "⚡ Impulse Fast-Track + Runner Trailing + Impulse Radar Active"
@@ -4741,7 +4774,7 @@ class AIOrchestrator:
                 if news.get("fresh") and news.get("articles"):
                     for a in Config.ASSETS:
                         self.asset_state[a]["news_sentiment"] = news["articles"][0]["sentiment"]
-                    last_news = time.time()
+                last_news = time.time()
 
     def _load_and_backfill(self, asset, tf):
         interval = {60: "1m", 300: "5m", 900: "15m", 3600: "1h", 14400: "4h"}[tf]
@@ -4765,10 +4798,10 @@ class AIOrchestrator:
                         fetched.append(c)
                 with self.topology.lock:
                     self.topology.candles[tf][asset] = fetched
-                logger.info(f"🌐 Backfilled {len(fetched)} candles for {asset} [{interval}]")
+                logger.info(f"Backfilled {len(fetched)} candles for {asset} ({interval})")
                 return
         except Exception as e:
-            logger.error(f"Binance REST backfill error for {asset} {tf}: {e}")
+            logger.error(f"Binance REST backfill error for {asset} ({tf}): {e}")
 
         candles = self.mongo.load_candles(asset, tf, limit=300)
         if candles:
