@@ -1916,9 +1916,7 @@ class PositionSizingEngine:
         self.preset = "balanced"
         self.apply_preset(self.RISK_PRESET)
 
-    # -----------------------------------------------------------------
     # CAPITAL / PRESET HELPERS
-    # -----------------------------------------------------------------
     def apply_preset(self, name: str):
         key = (name or "balanced").lower()
         if key not in self.PRESETS:
@@ -1944,16 +1942,16 @@ class PositionSizingEngine:
         Agar user ne ACCOUNT_BALANCE_USD env khud set kiya hai to use nahi chhedte."""
         if os.getenv("ACCOUNT_BALANCE_USD") is None:
             Config.ACCOUNT_BALANCE_USD = round(self.total_capital_usd(), 2)
-            logger.info(f"💰 Capital synced: ${Config.ACCOUNT_BALANCE_USD:,.2f} "
-                        f"(~₹{Config.ACCOUNT_BALANCE_USD * self.USD_INR_RATE:,.0f}) | preset={self.preset}")
+            logger.info(
+                f"💰 Capital synced: ${Config.ACCOUNT_BALANCE_USD:,.2f} "
+                f"(~₹{Config.ACCOUNT_BALANCE_USD * self.USD_INR_RATE:,.0f}) | preset={self.preset}"
+            )
 
     def invalidate_cache(self):
         with self._cache_lock:
             self._eq_cache = (0.0, None)
 
-    # -----------------------------------------------------------------
     # MULTIPLIER HELPERS
-    # -----------------------------------------------------------------
     def _get_asset_allotment_usd(self, symbol: str = None, account_balance: float = None) -> float:
         clean = self._clean_symbol(symbol) if symbol else ""
         if clean in self.INR_ALLOTMENT:
@@ -1996,8 +1994,14 @@ class PositionSizingEngine:
         seg = candles[-(base_bars + 1):]
         if len(seg) < period + 30:
             return 1.0
-        tr = [max(seg[i]["high"] - seg[i]["low"], abs(seg[i]["high"] - seg[i - 1]["close"]),
-                  abs(seg[i]["low"] - seg[i - 1]["close"])) for i in range(1, len(seg))]
+        tr = [
+            max(
+                seg[i]["high"] - seg[i]["low"],
+                abs(seg[i]["high"] - seg[i - 1]["close"]),
+                abs(seg[i]["low"] - seg[i - 1]["close"]),
+            )
+            for i in range(1, len(seg))
+        ]
         cur = sum(tr[-period:]) / period
         base = sum(tr) / len(tr)
         return (cur / base) if base > 0 else 1.0
@@ -2081,9 +2085,7 @@ class PositionSizingEngine:
             return self.QTY_STEP.get(symbol.upper().replace("/", ""), self.QTY_STEP["DEFAULT"])
         return self.QTY_STEP["DEFAULT"]
 
-    # -----------------------------------------------------------------
     # CORE SIZING CALCULATION
-    # -----------------------------------------------------------------
     def calculate(
         self,
         entry: float,
@@ -2139,12 +2141,20 @@ class PositionSizingEngine:
         if budget_left is not None:
             allowed = budget_left * self.LOSS_BUDGET_USE
             if allowed <= 0:
-                return self._skip_result(f"{budget_tag}LossBudgetExhausted", risk_per_unit=risk_per_unit,
-                                         entry=entry, extras=extras_common)
+                return self._skip_result(
+                    f"{budget_tag}LossBudgetExhausted",
+                    risk_per_unit=risk_per_unit,
+                    entry=entry,
+                    extras=extras_common,
+                )
             if allowed < full_max_loss:
                 if allowed < self.LOSS_BUDGET_MIN_FRACTION * full_max_loss:
-                    return self._skip_result(f"{budget_tag}LossBudgetTooLow({allowed:.2f}USD)",
-                                             risk_per_unit=risk_per_unit, entry=entry, extras=extras_common)
+                    return self._skip_result(
+                        f"{budget_tag}LossBudgetTooLow({allowed:.2f}USD)",
+                        risk_per_unit=risk_per_unit,
+                        entry=entry,
+                        extras=extras_common,
+                    )
                 max_loss_usd = allowed
                 budget_note = f"{budget_tag}Budget"
 
@@ -2171,8 +2181,12 @@ class PositionSizingEngine:
                 "risk_based_qty": round(risk_based_qty, 6),
                 "budget_cap_qty": round(budget_cap_qty, 6),
             })
-            return self._skip_result(f"BelowMinNotional({notional:.2f}<{min_notional})",
-                                     risk_per_unit=risk_per_unit, entry=entry, extras=res)
+            return self._skip_result(
+                f"BelowMinNotional({notional:.2f}<{min_notional})",
+                risk_per_unit=risk_per_unit,
+                entry=entry,
+                extras=res,
+            )
 
         final_risk_usd = qty * risk_per_unit
         parts = []
@@ -2213,17 +2227,21 @@ class PositionSizingEngine:
     @staticmethod
     def _skip_result(reason: str, risk_per_unit: float = 0.0, entry: float = 0.0, extras: dict = None) -> dict:
         base = {
-            "quantity": 0.0, "risk_usd": 0.0, "risk_inr": 0.0, "notional": 0.0,
-            "max_loss_usd": 0.0, "size_note": "", "skipped": True,
-            "skip_reason": reason, "error": reason,
+            "quantity": 0.0,
+            "risk_usd": 0.0,
+            "risk_inr": 0.0,
+            "notional": 0.0,
+            "max_loss_usd": 0.0,
+            "size_note": "",
+            "skipped": True,
+            "skip_reason": reason,
+            "error": reason,
         }
         if extras:
             base.update(extras)
         return base
 
-    # -----------------------------------------------------------------
     # PORTFOLIO HEAT & DIRECTIONAL CONCENTRATION
-    # -----------------------------------------------------------------
     @staticmethod
     def open_risk(trades) -> float:
         """Abhi khula asli risk. TP1 ke baad SL entry par hota hai, isliye us trade ka risk 0 maana jata hai."""
@@ -2234,8 +2252,12 @@ class PositionSizingEngine:
             total += float(t.get("risk_usd", 0) or 0)
         return total
 
-    def check_portfolio(self, active_trades, new_direction: str = None,
-                        new_risk_usd: float = 0.0) -> Tuple[bool, float, str]:
+    def check_portfolio(
+        self,
+        active_trades,
+        new_direction: str = None,
+        new_risk_usd: float = 0.0,
+    ) -> Tuple[bool, float, str]:
         trades = list(active_trades.values()) if isinstance(active_trades, dict) else list(active_trades or [])
         capital = self.total_capital_usd()
         open_risk = self.open_risk(trades)
@@ -2245,8 +2267,11 @@ class PositionSizingEngine:
         same_dir_count = 0
         if new_direction:
             nd = new_direction.upper()
-            same_dir_count = sum(1 for t in trades
-                                 if str(t.get("direction", "")).upper() == nd and not t.get("tp1_hit", False))
+            same_dir_count = sum(
+                1
+                for t in trades
+                if str(t.get("direction", "")).upper() == nd and not t.get("tp1_hit", False)
+            )
 
         if heat_after > self.PORTFOLIO_HEAT_CAP_PCT:
             reason = f"HeatCap({heat_after:.2f}%>{self.PORTFOLIO_HEAT_CAP_PCT}%)"
@@ -2266,9 +2291,7 @@ class PositionSizingEngine:
         ok, heat_pct, _ = self.check_portfolio(active_trades, new_direction=new_direction)
         return ok, heat_pct
 
-    # -----------------------------------------------------------------
     # DASHBOARD STATUS
-    # -----------------------------------------------------------------
     def status(self, active_trades=None) -> dict:
         capital = self.total_capital_usd()
         trades = list(active_trades.values()) if isinstance(active_trades, dict) else list(active_trades or [])
@@ -2285,21 +2308,24 @@ class PositionSizingEngine:
                 "max_risk_inr_full_size": round(usd * self.MAX_RISK_PER_TRADE_PCT / 100.0 * self.USD_INR_RATE, 0),
             })
         return {
-            "preset": self.preset, "mode": self.ALLOTMENT_MODE,
-            "capital_usd": round(capital, 2), "capital_inr": round(capital * self.USD_INR_RATE, 0),
+            "preset": self.preset,
+            "mode": self.ALLOTMENT_MODE,
+            "capital_usd": round(capital, 2),
+            "capital_inr": round(capital * self.USD_INR_RATE, 0),
             "open_risk_usd": round(open_risk, 2),
             "heat_pct": round(open_risk / capital * 100.0, 2) if capital > 0 else 0.0,
             "heat_cap_pct": self.PORTFOLIO_HEAT_CAP_PCT,
             "drawdown_pct": round(stats["drawdown_pct"], 2),
             "closed_trades_counted": stats["trades"],
-            "defense_mult": defense_mult, "defense_reason": defense_reason,
+            "defense_mult": defense_mult,
+            "defense_reason": defense_reason,
             "loss_budget_left_usd": (round(left, 2) if left is not None else None),
             "loss_budget_scope": tag,
             "max_leverage": min(float(getattr(Config, "MAX_LEVERAGE", 5.0)), self.SURVIVAL_MAX_LEVERAGE),
             "max_risk_per_trade_pct": self.MAX_RISK_PER_TRADE_PCT,
             "assets": assets,
         }
-
+        
 # =====================================================================
 # INSTITUTIONAL SIGNAL ENGINE
 # =====================================================================
