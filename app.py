@@ -4258,17 +4258,27 @@ class AIOrchestrator:
             if not corr_ok:
                 self._log_fast_reject(asset, price, direction, corr_reason, "CorrelationShield", strength)
                 return
-            heat_ok, heat_pct = self.sizing_engine.portfolio_heat_ok(self.active_trades)
+             heat_ok, heat_pct = self.sizing_engine.portfolio_heat_ok(self.active_trades, new_direction=direction)
             if not heat_ok:
                 self._log_fast_reject(asset, price, direction,
                                       f"Portfolio heat {heat_pct}% > cap {Config.MAX_PORTFOLIO_HEAT_PCT}%",
                                       "PortfolioHeat", strength)
                 return
 
-            sizing = self.sizing_engine.calculate(price, dec["sl"])
-            if sizing.get("quantity", 0) <= 0:
-                self._log_fast_reject(asset, price, direction, "Invalid position size", "Sizing", strength)
-                return
+        sizing = self.sizing_engine.calculate(
+            entry=price,
+            sl=dec["sl"],
+            symbol=asset,
+            quality_score=strength,
+            direction=direction,
+            htf_trend=self.asset_state.get(asset, {}).get("htf_trend", "NEUTRAL"),
+            atr=dec.get("atr"),
+            counter_trend=bool(dec.get("counter")),
+        )
+        if sizing.get("skipped") or sizing.get("quantity", 0) <= 0:
+            reason = sizing.get("skip_reason") or "Invalid position size"
+            self._log_fast_reject(asset, price, direction, reason, "Sizing", strength)
+            return
 
             score = int(round(strength))
             tier = "EXTREME" if score >= 80 else ("HIGH" if score >= 65 else "VALID")
