@@ -1,24 +1,26 @@
 # =====================================================================
-# app.py – AlphaBot v10.0 FINAL INSTITUTIONAL EDITION
+# app.py - AlphaBot v11.0 PRO
 # =====================================================================
-# MASTER UPGRADES (v9 -> v10):
-#   FIXED   : MCB bypass bug in pending queue
-#   FIXED   : Funding rate polling 30s -> 10min
-#   FIXED   : Correlation shield now softer (blocks only if 2+ same-dir)
-#   FIXED   : Structure trailing now uses 5m lows + ATR cap
-#   FIXED   : CVD now uses rate-of-change (delta), not absolute value
-#   FIXED   : Weighted PnL edge case guarded with bounds
-#   FIXED   : Performance metrics fallback honest when no data
-#   FIXED   : Dead code removed & URL ping error handling secured
-#   NEW     : Backtest Engine (offline replay on 1yr historical)
-#   NEW     : Position Sizing Engine (0.5% risk/trade)
-#   NEW     : Daily/Weekly Loss Circuit Breaker
-#   NEW     : CVD Persistence in MongoDB
-#   NEW     : Performance Attribution (WR by regime/session/tier)
-#   NEW     : Slippage Model (0.10% applied to live + backtest)
-#   NEW     : Telegram Inline Buttons (Close/Pause)
-#   KEPT    : v9's OI 4-Quadrant, Funding Filter, TP1/TP2/TP3 Scale-Out,
-#             OrderBook Imbalance, IST Session Bias, Auto-MCB
+# v10 -> v11 (kyun signal nahi aata tha aur kyun loss hota tha, uske hisaab se):
+#   FIXED  : Pattern-brain hard gate. Module na mile ya allow_* False ho to har signal REJECT hota tha.
+#            Ab sirf bonus/penalty hai (hard gate sirf REQUIRE_PATTERN_CONFIRMATION=true par).
+#   FIXED  : 15m+1h EMA-cross ka wait. Tez dump/pump mein EMA cross ghanto baad aata hai.
+#            Ab price-vs-EMA + 1h close se "Fast Breakdown/Breakout" direction milti hai.
+#   FIXED  : 5m verification bahut tight thi (entry drift 0.35 ATR, OB 0.55/1.85). Tez move = rejection.
+#   FIXED  : Chop-zone rule volume expansion ke time bhi signal rok deta tha.
+#   FIXED  : Asset cooldown 1h -> 30m, TP3 par poori position band hoti thi (bada trend kat jata tha).
+#   FIXED  : log_rejected ke kai calls mein score_breakdown galat column mein jata tha.
+#   FIXED  : Quantity pending se pehle fix hoti thi; ab final entry par recompute.
+#   FIXED  : Dashboard par bina login Close/Reset (GET) chalta tha. Ab POST + DASHBOARD_TOKEN.
+#   FIXED  : Single-thread dashboard server -> ThreadingHTTPServer.
+#   NEW    : ImpulseMomentumEngine (5m + 15m): range/ATR, body, volume, breakout, thrust se move turant pakadta hai.
+#            Entry: IMMEDIATE (chase limit ke andar) ya PULLBACK (0.20-0.55 retrace + trigger candle).
+#   NEW    : Runner trailing (TP1 ke baad ATR trail), TP3 par band nahi, 24h tak chal sakta hai.
+#   NEW    : Dashboard: Impulse Radar (kyun signal nahi), Signal Funnel (24h gate-wise rejections), /api/state.
+#   NEW    : ImpulseBacktester + /backtest endpoint + CLI:  python app.py --backtest BTCUSDT 180
+#   KEPT   : v10 ka OI 4-Quadrant, Funding, OB imbalance, Absorption, Circuit Breakers, Telegram, Mongo/SQLite.
+#
+# NOTE: Yeh trading signal software hai, profit ki guarantee nahi. Pehle paper-trade karein.
 # =====================================================================
 
 import math
@@ -33,8 +35,10 @@ import requests
 import sqlite3
 import gc
 import html
+import hmac
+import sys
 import urllib.parse
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from collections import deque, defaultdict
 from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -95,7 +99,7 @@ except ImportError:
     HAS_PYMONGO = False
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
-logger = logging.getLogger("AlphaBot-v10.0-FINAL")
+logger = logging.getLogger("AlphaBot-v11.0-PRO")
 logger.info(f"Modules loaded | HAS_MULTI_OI={HAS_MULTI_OI} | HAS_XRAY_BRAIN={HAS_XRAY_BRAIN}")
 
 class Config:
@@ -127,7 +131,7 @@ class Config:
     TP3_RR = 3.5
 
     MAX_SIGNALS_PER_DAY = 20
-    ASSET_COOLDOWN_HOURS = 1.0
+    ASSET_COOLDOWN_HOURS = 0.5
 
     # MCB (consecutive loss based)
     MCB_MAX_CONSECUTIVE_LOSSES = 3
@@ -176,14 +180,57 @@ class Config:
     ABSORPTION_MIN_SCORE = 35
     ABSORPTION_EXIT_SCORE = 80
     REST_FALLBACK_INTERVAL = 30
-    ATR_NOISE_MULTIPLIER = 0.45
+    ATR_NOISE_MULTIPLIER = 0.30
     CVD_EXHAUSTION_PENALTY = 12
     VOLUME_EXPANSION_RATIO = 1.4
     PARABOLIC_RSI_THRESHOLD = 68
     OVEREXTENSION_ATR_MULT = 2.2
 
     CVD_PERSIST_SECONDS = 300
-    REQUIRE_PATTERN_CONFIRMATION = os.getenv("REQUIRE_PATTERN_CONFIRMATION", "true").lower() == "true"
+    REQUIRE_PATTERN_CONFIRMATION = os.getenv("REQUIRE_PATTERN_CONFIRMATION", "false").lower() == "true"
+
+    # ------------------------------------------------------------------
+    # v11 PRO settings (sab kuch environment variable se override ho sakta hai)
+    # ------------------------------------------------------------------
+    # Dashboard par Close / Reset buttons tabhi chalenge jab yeh token set ho
+    DASHBOARD_TOKEN = os.getenv("DASHBOARD_TOKEN", "")
+
+    # Impulse / Momentum Fast-Track (bade move ko jaldi pakadne wala engine)
+    FAST_TRACK_ENABLED = os.getenv("FAST_TRACK_ENABLED", "true").lower() == "true"
+    FAST_ASSET_COOLDOWN_SECONDS = int(os.getenv("FAST_ASSET_COOLDOWN_SECONDS", str(20 * 60)))
+    IMPULSE_BREAKOUT_LOOKBACK = 20
+    IMPULSE_THRUST_BARS = 4
+    IMPULSE_PARAMS = {
+        # range_mult: bar ki range >= X * ATR | body_ratio: body/range | close_extreme: close range ke
+        # top/bottom X% mein | vol_mult: volume >= X * 20-bar average | thrust_mult: 4 bar ka net move >= X * ATR
+        300: {"range_mult": 2.2, "body_ratio": 0.55, "close_extreme": 0.30, "vol_mult": 1.5, "thrust_mult": 3.0},
+        900: {"range_mult": 1.6, "body_ratio": 0.55, "close_extreme": 0.30, "vol_mult": 1.3, "thrust_mult": 2.6},
+    }
+    IMPULSE_MIN_STRENGTH = 55.0
+    IMPULSE_COUNTER_TREND_MIN_STRENGTH = 72.0
+    IMPULSE_IMMEDIATE_MIN_STRENGTH = 62.0
+    IMPULSE_MAX_CHASE_ATR = 0.7
+    IMPULSE_EXHAUSTION_ATR = 4.5
+    IMPULSE_PULLBACK_MIN = 0.20
+    IMPULSE_PULLBACK_MAX = 0.55
+    IMPULSE_WINDOW_SECONDS = 4 * 3600
+    IMPULSE_TP3_RR = 4.0
+
+    # Stop-loss limits (ATR 15m ke multiple mein)
+    MIN_SL_ATR_MULT = 1.1
+    MAX_SL_ATR_MULT = 2.6
+
+    # Runner trailing (TP1 ke baad profit ko chalne dena)
+    TRAIL_ATR_MULT = 2.2
+    TRAIL_ATR_MULT_TIGHT = 1.5
+    RUNNER_MAX_HOLD_SECONDS = 24 * 3600
+
+    # 5m verification (pehle bahut tight tha, tez move mein signal maar deta tha)
+    PENDING_DRIFT_ATR_MULT = 1.0
+    PENDING_OB_MIN = 0.40
+    PENDING_OB_MAX = 2.5
+
+    BACKTEST_WARMUP_BARS = 220
 
 # =====================================================================
 # DATA VALIDATION
@@ -639,6 +686,26 @@ class TradeDatabase:
             return [dict(r) for r in cur.fetchall()]
         except Exception:
             return []
+        finally:
+            cur.close()
+
+    def get_rejection_funnel(self, hours: int = 24, limit: int = 12) -> dict:
+        """Pichhle X ghante mein signals kis gate/reason par ruke: 'bot kyun chup hai' ka seedha jawab."""
+        conn = self._get_conn()
+        cur = conn.cursor()
+        since = int(time.time()) - hours * 3600
+        try:
+            cur.execute(
+                "SELECT COALESCE(NULLIF(gate_name,''),'Engine'), COUNT(*) FROM rejected_signals "
+                "WHERE timestamp >= ? GROUP BY 1 ORDER BY 2 DESC LIMIT ?", (since, limit))
+            gates = [{"gate": r[0], "count": r[1]} for r in cur.fetchall()]
+            cur.execute(
+                "SELECT substr(reason,1,52), COUNT(*) FROM rejected_signals "
+                "WHERE timestamp >= ? GROUP BY 1 ORDER BY 2 DESC LIMIT ?", (since, limit))
+            reasons = [{"reason": r[0], "count": r[1]} for r in cur.fetchall()]
+            return {"hours": hours, "gates": gates, "reasons": reasons}
+        except Exception as e:
+            return {"hours": hours, "gates": [], "reasons": [], "error": str(e)}
         finally:
             cur.close()
 
@@ -1673,6 +1740,27 @@ class InstitutionalSignalEngine:
             result["regime"] = "REVERSAL"
         return result
 
+    def _resolve_direction(self, price, ema20_15, ema50_15, ema20_1h, ema50_1h, last_close_1h, rsi_15, regime):
+        """Direction + trend score. EMA-cross ke lag se bachne ke liye price/1h-close wale fast rules bhi hain."""
+        bull15 = ema20_15 > ema50_15
+        bull1h = ema20_1h > ema50_1h
+        if bull15 and bull1h and rsi_15 >= 50:
+            return "BUY", 22, ""
+        if (not bull15) and (not bull1h) and rsi_15 <= 50:
+            return "SELL", 22, ""
+        # EMA cross abhi nahi hua par price dono EMA ke paar aur 1h close bhi EMA20 ke paar = asli move
+        if price < ema20_15 and price < ema50_15 and last_close_1h < ema20_1h and rsi_15 <= 46:
+            return "SELL", 20, "Fast Breakdown (EMA lag bypass)"
+        if price > ema20_15 and price > ema50_15 and last_close_1h > ema20_1h and rsi_15 >= 54:
+            return "BUY", 20, "Fast Breakout (EMA lag bypass)"
+        if bull15 and rsi_15 >= 60 and price > ema20_15:
+            return "BUY", 18, "15m Fast Breakout"
+        if (not bull15) and rsi_15 <= 40 and price < ema20_15:
+            return "SELL", 18, "15m Fast Breakdown"
+        if regime["regime"] == "REVERSAL" and (rsi_15 >= 74 or rsi_15 <= 26):
+            return ("SELL" if rsi_15 >= 74 else "BUY"), 18, "Extreme RSI Reversal"
+        return None
+
     def evaluate(self, asset: str, price: float, volume: float, btc_state: dict = None):
         oi_data = self.multi_oi.fetch_composite_oi(asset)
         abs_meter = self.absorption.get_meter(asset)
@@ -1714,30 +1802,19 @@ class InstitutionalSignalEngine:
             regime = self._detect_regime(asset, price, last_15m_vol, c15, rsi_15, ema20_15, atr_15, oi_data)
             breakdown["Regime"] = regime["regime"]
 
-            if regime["regime"] == "RANGE" and abs(price - ema20_15) <= (Config.ATR_NOISE_MULTIPLIER * atr_15):
+            if (regime["regime"] == "RANGE" and not regime["vol_expansion"]
+                    and abs(price - ema20_15) <= (Config.ATR_NOISE_MULTIPLIER * atr_15)):
                 return {"status": "NO SETUP", "direction": None, "score": 0,
                         "reason": "Chop Zone: Near EMA20", "breakdown": breakdown}
 
-            trend_15_bull = ema20_15 > ema50_15
-            trend_1h_bull = ema20_1h > ema50_1h
-
-            if trend_15_bull and trend_1h_bull and rsi_15 >= 52:
-                direction, trend_score = "BUY", 22
-            elif not trend_15_bull and not trend_1h_bull and rsi_15 <= 48:
-                direction, trend_score = "SELL", 22
-            elif trend_15_bull and rsi_15 >= 62 and price > ema20_15:
-                direction, trend_score = "BUY", 18
-                breakdown["TrendNotice"] = "15m Fast Breakout"
-            elif not trend_15_bull and rsi_15 <= 38 and price < ema20_15:
-                direction, trend_score = "SELL", 18
-                breakdown["TrendNotice"] = "15m Fast Breakdown"
-            elif regime["regime"] == "REVERSAL" and (rsi_15 >= 74 or rsi_15 <= 26):
-                direction = "SELL" if rsi_15 >= 74 else "BUY"
-                trend_score = 18
-                breakdown["TrendNotice"] = "Extreme RSI Reversal"
-            else:
+            resolved = self._resolve_direction(price, ema20_15, ema50_15, ema20_1h, ema50_1h,
+                                               closes_1h[-1], rsi_15, regime)
+            if resolved is None:
                 return {"status": "NO SETUP", "direction": None, "score": 0,
                         "reason": "MTF Trend Conflict", "breakdown": breakdown}
+            direction, trend_score, trend_notice = resolved
+            if trend_notice:
+                breakdown["TrendNotice"] = trend_notice
 
             trend_score = max(5, min(25, trend_score + (3 if session_mod > 0 else session_mod)))
             breakdown["Trend"] = trend_score
@@ -1907,28 +1984,40 @@ class InstitutionalSignalEngine:
         breakdown["Direction"] = direction
         brain_blocked = False
         p_name = "NONE"
+        require_pat = getattr(Config, "REQUIRE_PATTERN_CONFIRMATION", False)
         if self.xray_brain is not None:
-            brain_res = self.xray_brain.evaluate_pattern(
-                asset=asset,
-                price=price,
-                ema20_15=ema20_15,
-                ema50_15=ema50_15,
-                ema20_1h=ema20_1h,
-                ema50_1h=ema50_1h,
-            )
+            try:
+                brain_res = self.xray_brain.evaluate_pattern(
+                    asset=asset,
+                    price=price,
+                    ema20_15=ema20_15,
+                    ema50_15=ema50_15,
+                    ema20_1h=ema20_1h,
+                    ema50_1h=ema50_1h,
+                )
+            except Exception as e:
+                logger.error(f"Pattern brain error: {e}")
+                brain_res = {}
             p_name = brain_res.get("pattern", "NONE")
             p_bonus = int(brain_res.get("bonus", 0) or 0)
-            if getattr(Config, "REQUIRE_PATTERN_CONFIRMATION", False) and p_name in ("NONE", "NORMAL_SCAN", ""):
+            if require_pat and p_name in ("NONE", "NORMAL_SCAN", ""):
                 brain_blocked = True
-            elif direction == "BUY" and not brain_res.get("allow_buy", False):
-                brain_blocked = True
-            elif direction == "SELL" and not brain_res.get("allow_sell", False):
-                brain_blocked = True
-            else:
-                if p_bonus:
-                    total_score += p_bonus
-                    breakdown["PatternBrain"] = p_bonus
-        elif getattr(Config, "REQUIRE_PATTERN_CONFIRMATION", False):
+            elif direction == "BUY" and brain_res and not brain_res.get("allow_buy", False):
+                if require_pat:
+                    brain_blocked = True
+                else:
+                    total_score -= 6
+                    breakdown["PatternBrainPenalty"] = -6
+            elif direction == "SELL" and brain_res and not brain_res.get("allow_sell", False):
+                if require_pat:
+                    brain_blocked = True
+                else:
+                    total_score -= 6
+                    breakdown["PatternBrainPenalty"] = -6
+            elif p_bonus:
+                total_score += p_bonus
+                breakdown["PatternBrain"] = p_bonus
+        elif require_pat:
             brain_blocked = True
         breakdown["Pattern"] = p_name
         breakdown["Total"] = total_score
@@ -2085,12 +2174,12 @@ class PendingVerificationQueue:
                     continue
 
                 ob_ratio = self.futures.get_ob_imbalance(asset.lower())
-                if data['direction'] == 'BUY' and ob_ratio < 0.55:
+                if data['direction'] == 'BUY' and ob_ratio < Config.PENDING_OB_MIN:
                     data['reject_reason'] = f"5m Verify Failed: Ask Wall ({ob_ratio}x)"
                     self.rejected_pending.append(data)
                     to_remove.append(key)
                     continue
-                elif data['direction'] == 'SELL' and ob_ratio > 1.85:
+                elif data['direction'] == 'SELL' and ob_ratio > Config.PENDING_OB_MAX:
                     data['reject_reason'] = f"5m Verify Failed: Bid Wall ({ob_ratio}x)"
                     self.rejected_pending.append(data)
                     to_remove.append(key)
@@ -2112,8 +2201,8 @@ class PendingVerificationQueue:
                     continue
 
                 drift = abs(close_5m - data['start_price'])
-                if drift > 0.35 * atr_5m:
-                    data['reject_reason'] = f"5m Verify Failed: Entry Drift {drift:.2f} > 0.35*ATR"
+                if drift > Config.PENDING_DRIFT_ATR_MULT * atr_5m:
+                    data['reject_reason'] = f"5m Verify Failed: Entry Drift {drift:.2f} > {Config.PENDING_DRIFT_ATR_MULT}*ATR5"
                     self.rejected_pending.append(data)
                     to_remove.append(key)
                     continue
@@ -2267,11 +2356,12 @@ class TelegramPipeline:
         self.queue.put(text)
 
     def fire_signal(self, asset, direction, price, sl, tp1, tp2, tp3, logic, news,
-                    score, trade_id, session, rr, regime, signal_token=None, tier="HIGH", quantity=0.0):
+                    score, trade_id, session, rr, regime, signal_token=None, tier="HIGH", quantity=0.0, runner=False):
+        tp3_label = "🏃 TP3 (4R) + Trailing Runner (20%)" if runner else "🚀 TP3 (3.5R - 20%)"
         dir_emoji = "🟢 LONG / BUY" if direction == "BUY" else "🔴 SHORT / SELL"
         tier_badge = "🔥 EXTREME" if tier == "EXTREME" else ("⚡ HIGH" if tier == "HIGH" else "✅ VALID")
         msg = (
-            f"🏛️ <b>ALPHABOT v10.0 FINAL SIGNAL</b>\n"
+            f"🏛️ <b>ALPHABOT v11.0 PRO SIGNAL</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━\n"
             f"🪙 <b>{Config.DISPLAY_NAMES.get(asset, asset)}</b> | <b>{regime}</b>\n"
             f"📌 <b>{dir_emoji}</b>\n"
@@ -2281,7 +2371,7 @@ class TelegramPipeline:
             f"🛑 <b>SL:</b> <code>{sl:.2f}</code>\n"
             f"🎯 <b>TP1 (1R - 50%):</b> <code>{tp1:.2f}</code>\n"
             f"🎯 <b>TP2 (2R - 30%):</b> <code>{tp2:.2f}</code>\n"
-            f"🚀 <b>TP3 (3.5R - 20%):</b> <code>{tp3:.2f}</code>\n"
+            f"<b>{tp3_label}:</b> <code>{tp3:.2f}</code>\n"
             f"📦 <b>Qty:</b> <code>{quantity}</code> | <b>RR:</b> 1:{rr:.2f}\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━\n"
             f"🧠 {html.escape(logic)}\n"
@@ -2361,9 +2451,10 @@ class ActiveTradeLifecycle:
                         to_close.append((tid, current_price, raw, f"EmergencyHealth-{health}%"))
                         continue
 
-                    if trade_duration > Config.MAX_HOLD_TIME:
+                    max_hold = Config.RUNNER_MAX_HOLD_SECONDS if trade.get('runner') else Config.MAX_HOLD_TIME
+                    if trade_duration > max_hold:
                         raw = (current_price - trade['entry']) if trade['direction'] == 'BUY' else (trade['entry'] - current_price)
-                        to_close.append((tid, current_price, raw, "MaxHold-4h"))
+                        to_close.append((tid, current_price, raw, f"MaxHold-{int(max_hold / 3600)}h"))
                         continue
 
                     if (not trade.get('tp1_hit') and trade_duration > Config.TIME_DECAY_SECONDS and
@@ -2537,6 +2628,590 @@ class BacktestEngine:
 
 
 # =====================================================================
+# v11: IMPULSE / MOMENTUM FAST-TRACK ENGINE
+# =====================================================================
+# Problem jo v10 mein tha:
+#   * Sirf 15m candle close par evaluate hota tha aur 15m + 1h EMA cross dono ka wait karta tha.
+#     Tez dump/pump mein EMA cross ghanto baad aata hai, tab tak 3000-4000 point ka move ho chuka hota hai.
+#   * Normal signal ko 5m verification queue mein "entry drift" aur "volume decay" se maar diya jata tha,
+#     yaani jitna tez move, utna zyada rejection.
+# Yeh engine candles ki shakti (range/ATR, body, volume, breakout, thrust) se move ko shuru hote hi pakadta hai,
+# phir ya to turant (chase limit ke andar) ya pehle pullback par entry deta hai.
+# Saari detection logic "pure functions" hai: live bot aur backtester dono wahi code use karte hain.
+# =====================================================================
+class ImpulseMomentumEngine:
+    def __init__(self, topology):
+        self.topology = topology
+        self.lock = threading.RLock()
+        self.active: Dict[str, dict] = {}
+        self.last_scan: Dict[str, Dict[int, dict]] = {a: {} for a in Config.ASSETS}
+        self.notes: Dict[str, Tuple[int, str]] = {}
+        self.last_fire: Dict[str, float] = {}
+
+    # ---------------------------- pure helpers ----------------------------
+    @staticmethod
+    def htf_bias_score(price: float, ema20_1h: float, ema50_1h: float) -> int:
+        """-3 (strong bear) se +3 (strong bull). Price ko bhi gino taaki EMA lag se bacha ja sake."""
+        score = 0
+        score += 1 if price > ema20_1h else -1
+        score += 1 if price > ema50_1h else -1
+        score += 1 if ema20_1h > ema50_1h else -1
+        return score
+
+    @staticmethod
+    def is_counter_trend(direction: str, bias_score: int) -> bool:
+        return (direction == "BUY" and bias_score <= -2) or (direction == "SELL" and bias_score >= 2)
+
+    @staticmethod
+    def scan_candles(candles: List[dict], atr: float, tf: int) -> dict:
+        """Aakhri completed candle impulse hai ya nahi. Koi lock/network nahi."""
+        pm = Config.IMPULSE_PARAMS.get(tf, Config.IMPULSE_PARAMS[900])
+        lb = Config.IMPULSE_BREAKOUT_LOOKBACK
+        n = Config.IMPULSE_THRUST_BARS
+        out = {
+            "impulse": False, "direction": None, "kind": "", "strength": 0.0,
+            "range_atr": 0.0, "body_ratio": 0.0, "vol_ratio": 0.0,
+            "breakout": False, "thrust_atr": 0.0, "reason": "", "tf": tf,
+        }
+        if atr <= 0 or len(candles) < lb + n + 2:
+            out["reason"] = "insufficient data"
+            return out
+
+        last = candles[-1]
+        rng = last["high"] - last["low"]
+        if rng <= 0:
+            out["reason"] = "flat bar"
+            return out
+
+        body_ratio = abs(last["close"] - last["open"]) / rng
+        range_atr = rng / atr
+        pos = (last["close"] - last["low"]) / rng
+        vols = [c["volume"] for c in candles[-21:-1]]
+        vol_ma = (sum(vols) / len(vols)) if vols else 0.0
+        vol_ratio = (last["volume"] / vol_ma) if vol_ma > 0 else 1.0
+
+        prior = candles[-(lb + 1):-1]
+        hh = max(c["high"] for c in prior)
+        ll = min(c["low"] for c in prior)
+        break_up = last["close"] > hh
+        break_dn = last["close"] < ll
+        bull = last["close"] > last["open"]
+        bear = last["close"] < last["open"]
+
+        net = last["close"] - candles[-(n + 1)]["close"]
+        thrust_atr = abs(net) / atr
+        same_dir = sum(1 for c in candles[-n:] if (c["close"] > c["open"]) == (net > 0))
+        pre = candles[-(lb + n + 1):-n]
+        pre_hh = max(c["high"] for c in pre)
+        pre_ll = min(c["low"] for c in pre)
+        thrust_break = (net > 0 and last["close"] > pre_hh) or (net < 0 and last["close"] < pre_ll)
+
+        out.update({"range_atr": round(range_atr, 2), "body_ratio": round(body_ratio, 2),
+                    "vol_ratio": round(vol_ratio, 2), "thrust_atr": round(thrust_atr, 2)})
+
+        direction, kind = None, ""
+        if range_atr >= pm["range_mult"] and body_ratio >= pm["body_ratio"]:
+            if bull and pos >= 1.0 - pm["close_extreme"] and (break_up or vol_ratio >= pm["vol_mult"]):
+                direction, kind = "BUY", "IMPULSE_BAR"
+            elif bear and pos <= pm["close_extreme"] and (break_dn or vol_ratio >= pm["vol_mult"]):
+                direction, kind = "SELL", "IMPULSE_BAR"
+        if direction is None and thrust_atr >= pm["thrust_mult"] and same_dir >= n - 1 and thrust_break:
+            direction = "BUY" if net > 0 else "SELL"
+            kind = "THRUST"
+
+        if direction is None:
+            out["reason"] = "no impulse"
+            return out
+
+        breakout = break_up if direction == "BUY" else break_dn
+        s = 35.0
+        s += min(20.0, max(0.0, range_atr - pm["range_mult"]) * 15.0)
+        s += min(15.0, max(0.0, vol_ratio - 1.0) * 10.0)
+        s += 10.0 if breakout else 0.0
+        s += min(10.0, max(0.0, body_ratio - 0.5) * 30.0)
+        s += min(10.0, max(0.0, thrust_atr - pm["thrust_mult"] * 0.6) * 6.0)
+        out.update({
+            "impulse": True, "direction": direction, "kind": kind,
+            "strength": round(min(100.0, s), 1), "breakout": breakout, "reason": kind,
+            "hi": last["high"], "lo": last["low"], "open": last["open"],
+            "close": last["close"], "bar_ts": last.get("timestamp", 0),
+        })
+        return out
+
+    @staticmethod
+    def build_trade(direction: str, entry: float, atr: float, anchor: float) -> Optional[dict]:
+        """Structure-based SL (anchor), ATR se bounded. Bahut door anchor ho to trade skip (chase nahi)."""
+        if atr <= 0 or entry <= 0:
+            return None
+        min_d = max(Config.MIN_SL_ATR_MULT * atr, entry * 0.0035)
+        max_d = Config.MAX_SL_ATR_MULT * atr
+        wrong_side = (direction == "BUY" and anchor >= entry) or (direction == "SELL" and anchor <= entry)
+        dist = min_d if wrong_side else abs(entry - anchor)
+        if dist > max_d:
+            return None
+        dist = max(dist, min_d)
+        sign = 1 if direction == "BUY" else -1
+        return {
+            "sl": entry - sign * dist,
+            "tp1": entry + sign * Config.TP1_RR * dist,
+            "tp2": entry + sign * Config.TP2_RR * dist,
+            "tp3": entry + sign * Config.IMPULSE_TP3_RR * dist,
+            "risk": dist, "rr": Config.IMPULSE_TP3_RR,
+        }
+
+    @staticmethod
+    def immediate_entry(imp: dict, price: float, atr: float, recent_move_atr: float) -> Tuple[bool, str]:
+        if imp["strength"] < Config.IMPULSE_IMMEDIATE_MIN_STRENGTH:
+            return False, f"strength {imp['strength']} < {Config.IMPULSE_IMMEDIATE_MIN_STRENGTH}"
+        chase = abs(price - imp["close"]) / atr if atr > 0 else 9.9
+        if chase > Config.IMPULSE_MAX_CHASE_ATR:
+            return False, f"chase {chase:.2f} ATR too far"
+        if recent_move_atr > Config.IMPULSE_EXHAUSTION_ATR:
+            return False, f"exhaustion {recent_move_atr:.1f} ATR already moved"
+        return True, "immediate"
+
+    @staticmethod
+    def pullback_entry(imp: dict, ext: float, price: float, last_bar: dict, prev_bar: dict) -> Tuple[bool, str, float]:
+        """Returns (ok, reason, retrace_fraction)."""
+        d = imp["direction"]
+        origin = imp["lo"] if d == "BUY" else imp["hi"]
+        leg = (ext - origin) if d == "BUY" else (origin - ext)
+        if leg <= 0:
+            return False, "no leg", 0.0
+        retrace = ((ext - price) / leg) if d == "BUY" else ((price - ext) / leg)
+        if retrace < Config.IMPULSE_PULLBACK_MIN:
+            return False, f"retrace {retrace:.2f} too shallow", retrace
+        if retrace > Config.IMPULSE_PULLBACK_MAX:
+            return False, f"retrace {retrace:.2f} too deep", retrace
+        if d == "BUY":
+            ok = last_bar["close"] > last_bar["open"] and last_bar["close"] > prev_bar["high"]
+        else:
+            ok = last_bar["close"] < last_bar["open"] and last_bar["close"] < prev_bar["low"]
+        return ok, ("pullback trigger" if ok else "waiting trigger candle"), retrace
+
+    # ----------------------------- live methods -----------------------------
+    def _note(self, asset: str, text: str):
+        self.notes[asset] = (int(time.time()), text)
+
+    def _bias_score(self, asset: str, price: float) -> int:
+        closes = [c["close"] for c in self.topology.get_completed(asset, 3600)][-150:]
+        if len(closes) < 55:
+            return 0
+        e20 = self.topology._ema(closes, 20)
+        e50 = self.topology._ema(closes, 50)
+        if not e20 or not e50:
+            return 0
+        return self.htf_bias_score(price, e20[-1], e50[-1])
+
+    def on_candle_close(self, asset: str, tf: int, price: float):
+        """Naye completed candle par impulse scan karo aur register karo."""
+        try:
+            candles = self.topology.get_completed(asset, tf)
+            atr = self.topology.get_atr(asset, period=14, tf=tf)
+            if len(candles) < 30 or atr <= 0:
+                return
+            info = self.scan_candles(candles[-80:], atr, tf)
+            self.last_scan[asset][tf] = {
+                "ts": int(time.time()), "impulse": info["impulse"], "direction": info["direction"],
+                "range_atr": info["range_atr"], "body_ratio": info["body_ratio"],
+                "vol_ratio": info["vol_ratio"], "thrust_atr": info["thrust_atr"],
+                "strength": info["strength"], "kind": info["kind"],
+            }
+            if not info["impulse"]:
+                return
+
+            bias = self._bias_score(asset, price)
+            counter = self.is_counter_trend(info["direction"], bias)
+            need = Config.IMPULSE_COUNTER_TREND_MIN_STRENGTH if counter else Config.IMPULSE_MIN_STRENGTH
+            if info["strength"] < need:
+                self._note(asset, f"{info['kind']} {info['direction']} ignored: strength {info['strength']} < {need}"
+                                  f"{' (counter-trend)' if counter else ''}")
+                return
+
+            with self.lock:
+                cur = self.active.get(asset)
+                if cur and cur["stage"] != "FIRED" and cur["direction"] == info["direction"] \
+                        and cur["strength"] >= info["strength"]:
+                    return
+                info.update({"ts": time.time(), "stage": "NEW", "bias": bias, "counter": counter,
+                             "tf_src": tf, "gate_logged": set(),
+                             "end_ts": info.get("bar_ts", 0) + tf})
+                self.active[asset] = info
+            self._note(asset, f"{info['kind']} {info['direction']} detected on {tf // 60}m | "
+                              f"strength {info['strength']} | bias {bias:+d}")
+            logger.info(f"⚡ IMPULSE [{asset}] {info['direction']} {info['kind']} {tf // 60}m "
+                        f"strength={info['strength']} range/ATR={info['range_atr']} vol={info['vol_ratio']}x bias={bias:+d}")
+        except Exception as e:
+            logger.error(f"Impulse scan error {asset}: {e}", exc_info=True)
+
+    def decide_entry(self, asset: str, price: float) -> Optional[dict]:
+        """None = kuch karna nahi. dict(ok=False) = rok diya (reason ke saath). dict(ok=True) = entry."""
+        now = time.time()
+        with self.lock:
+            imp = self.active.get(asset)
+            if not imp or imp["stage"] == "FIRED":
+                return None
+            if now - imp["ts"] > Config.IMPULSE_WINDOW_SECONDS:
+                self.active.pop(asset, None)
+                self._note(asset, "Impulse window expired")
+                return None
+
+            c5 = self.topology.get_completed(asset, 300)
+            c15 = self.topology.get_completed(asset, 900)
+            atr = self.topology.get_atr(asset, period=14, tf=900) or (price * 0.006)
+            if len(c5) < 3 or atr <= 0:
+                return None
+
+            d = imp["direction"]
+            origin = imp["lo"] if d == "BUY" else imp["hi"]
+            if (d == "BUY" and price < origin - 0.2 * atr) or (d == "SELL" and price > origin + 0.2 * atr):
+                self.active.pop(asset, None)
+                self._note(asset, "Impulse invalidated (price broke origin)")
+                return None
+
+            after = [c for c in c5 if c.get("timestamp", 0) >= imp.get("end_ts", imp.get("bar_ts", 0))]
+            if d == "BUY":
+                ext = max([imp["hi"]] + [c["high"] for c in after])
+                pb_extreme = min([c["low"] for c in after] or [price])
+            else:
+                ext = min([imp["lo"]] + [c["low"] for c in after])
+                pb_extreme = max([c["high"] for c in after] or [price])
+
+            mode, anchor, why = None, None, ""
+            if imp["stage"] == "NEW":
+                recent_move_atr = abs(price - c15[-7]["close"]) / atr if len(c15) >= 7 else 0.0
+                ok, why = self.immediate_entry(imp, price, atr, recent_move_atr)
+                if ok:
+                    mode = "IMMEDIATE"
+                    mid = (imp["hi"] + imp["lo"]) / 2.0
+                    anchor = mid - 0.3 * atr if d == "BUY" else mid + 0.3 * atr
+                else:
+                    imp["stage"] = "WAIT_PULLBACK"
+                    self._note(asset, f"{d} impulse: skip chase ({why}) -> waiting pullback")
+
+            if mode is None and imp["stage"] == "WAIT_PULLBACK":
+                ok, why, retrace = self.pullback_entry(imp, ext, price, c5[-1], c5[-2])
+                if ok:
+                    mode = "PULLBACK"
+                    anchor = pb_extreme - 0.3 * atr if d == "BUY" else pb_extreme + 0.3 * atr
+                else:
+                    self._note(asset, f"{d} impulse waiting pullback: {why}")
+                    return None
+
+            if mode is None:
+                return None
+
+            trade = self.build_trade(d, price, atr, anchor)
+            if trade is None:
+                self._note(asset, f"{d} {mode}: stop too wide, skipped")
+                return {"ok": False, "reason": "StopTooWide", "gate": "ImpulseStop", "imp": imp}
+
+            return {
+                "ok": True, "direction": d, "mode": mode, "entry": price, "atr": atr,
+                "strength": imp["strength"], "kind": imp["kind"], "bias": imp["bias"],
+                "counter": imp["counter"], "imp": imp, **trade,
+            }
+
+    def mark_fired(self, asset: str):
+        with self.lock:
+            imp = self.active.get(asset)
+            if imp:
+                imp["stage"] = "FIRED"
+            self.last_fire[asset] = time.time()
+        self._note(asset, "Signal fired")
+
+    def log_gate_once(self, asset: str, gate: str) -> bool:
+        """Ek impulse par ek gate sirf ek baar log ho (spam na ho). True = abhi pehli baar."""
+        with self.lock:
+            imp = self.active.get(asset)
+            if not imp:
+                return False
+            if gate in imp["gate_logged"]:
+                return False
+            imp["gate_logged"].add(gate)
+            return True
+
+    def radar(self) -> dict:
+        out = {}
+        with self.lock:
+            for a in Config.ASSETS:
+                act = self.active.get(a)
+                note = self.notes.get(a)
+                out[a] = {
+                    "scan": {str(tf // 60) + "m": v for tf, v in self.last_scan.get(a, {}).items()},
+                    "active": ({"direction": act["direction"], "kind": act["kind"], "stage": act["stage"],
+                                "strength": act["strength"], "age_min": int((time.time() - act["ts"]) / 60)}
+                               if act else None),
+                    "note": ({"age_s": int(time.time() - note[0]), "text": note[1]} if note else None),
+                }
+        return out
+
+
+# =====================================================================
+# v11: HISTORICAL KLINES + IMPULSE BACKTESTER
+# =====================================================================
+def fetch_klines_rest(symbol: str, interval: str = "15m", days: int = 180) -> List[dict]:
+    end_ms = int(time.time() * 1000)
+    cursor = end_ms - days * 24 * 3600 * 1000
+    raw = []
+    while cursor < end_ms:
+        try:
+            r = requests.get("https://api.binance.com/api/v3/klines",
+                             params={"symbol": symbol, "interval": interval, "startTime": cursor, "limit": 1000},
+                             timeout=15)
+            if r.status_code != 200:
+                break
+            batch = r.json()
+            if not batch:
+                break
+            raw.extend(batch)
+            cursor = batch[-1][0] + 1
+            time.sleep(0.12)
+        except Exception as e:
+            logger.error(f"Historical fetch error: {e}")
+            break
+    out = []
+    for d in raw[:-1]:
+        c = {"timestamp": d[0] // 1000, "open": float(d[1]), "high": float(d[2]),
+             "low": float(d[3]), "close": float(d[4]), "volume": float(d[5]), "complete": True}
+        if DataValidator.validate_candle(c):
+            out.append(c)
+    return out
+
+
+class ImpulseBacktester:
+    """15m candles par v11 impulse strategy ka replay.
+
+    Honest limits: sirf price/volume use hota hai (OI, funding, orderbook ka historical data nahi hota),
+    pullback 15m bars se approximate hota hai, aur ek bar ke andar SL/TP dono touch hon to SL pehle maana
+    jata hai (conservative). Result ko guarantee nahi, sirf strategy ka sanity-check samjhein.
+    """
+
+    def __init__(self, cost_pct: Optional[float] = None, risk_pct: Optional[float] = None):
+        self.cost_pct = Config.SLIPPAGE_PCT if cost_pct is None else cost_pct
+        self.risk_pct = Config.RISK_PER_TRADE_PCT if risk_pct is None else risk_pct
+
+    @staticmethod
+    def _atr_series(c: List[dict], period: int = 14) -> List[float]:
+        n = len(c)
+        tr = [0.0] * n
+        for i in range(1, n):
+            tr[i] = max(c[i]["high"] - c[i]["low"], abs(c[i]["high"] - c[i - 1]["close"]),
+                        abs(c[i]["low"] - c[i - 1]["close"]))
+        out = [0.0] * n
+        run = 0.0
+        for i in range(1, n):
+            run += tr[i]
+            if i > period:
+                run -= tr[i - period]
+            if i >= period:
+                out[i] = run / period
+        return out
+
+    @staticmethod
+    def _ema_full(values: List[float], period: int) -> List[float]:
+        if not values:
+            return []
+        m = 2.0 / (period + 1)
+        out = [values[0]]
+        for v in values[1:]:
+            out.append((v - out[-1]) * m + out[-1])
+        return out
+
+    def run_on_candles(self, symbol: str, c: List[dict]) -> dict:
+        warm = Config.BACKTEST_WARMUP_BARS
+        n = len(c)
+        if n < warm + 50:
+            return {"error": "Not enough candles", "symbol": symbol, "candles": n}
+
+        closes = [x["close"] for x in c]
+        atr_s = self._atr_series(c, 14)
+        e20 = self._ema_full(closes, 80)    # ~ 1h EMA20 (4 x 20 bars of 15m)
+        e50 = self._ema_full(closes, 200)   # ~ 1h EMA50
+        window_bars = max(1, int(Config.IMPULSE_WINDOW_SECONDS // 900))
+        cooldown_bars = max(1, int(Config.FAST_ASSET_COOLDOWN_SECONDS // 900))
+        max_hold_bars = int(Config.RUNNER_MAX_HOLD_SECONDS // 900)
+
+        trades: List[dict] = []
+        trade: Optional[dict] = None
+        pending: Optional[dict] = None
+        last_exit_i = -10 ** 9
+        i = warm
+        while i < n - 1:
+            bar = c[i]
+            atr = atr_s[i]
+
+            if trade is not None:
+                closed = self._manage(trade, bar, atr, i, max_hold_bars)
+                if closed is not None:
+                    trades.append(closed)
+                    trade = None
+                    last_exit_i = i
+                i += 1
+                continue
+
+            if atr <= 0:
+                i += 1
+                continue
+
+            info = ImpulseMomentumEngine.scan_candles(c[i - 59:i + 1], atr, 900)
+            if info["impulse"]:
+                bias = ImpulseMomentumEngine.htf_bias_score(bar["close"], e20[i], e50[i])
+                counter = ImpulseMomentumEngine.is_counter_trend(info["direction"], bias)
+                need = Config.IMPULSE_COUNTER_TREND_MIN_STRENGTH if counter else Config.IMPULSE_MIN_STRENGTH
+                if info["strength"] >= need:
+                    if pending is None or pending["direction"] != info["direction"] or info["strength"] > pending["strength"]:
+                        info.update({"i": i, "stage": "NEW", "bias": bias, "counter": counter})
+                        pending = info
+
+            if pending is not None and i - pending["i"] > window_bars:
+                pending = None
+
+            if pending is not None and (i - last_exit_i) >= cooldown_bars:
+                d = pending["direction"]
+                origin = pending["lo"] if d == "BUY" else pending["hi"]
+                price = bar["close"]
+                if (d == "BUY" and price < origin - 0.2 * atr) or (d == "SELL" and price > origin + 0.2 * atr):
+                    pending = None
+                else:
+                    mode, anchor = None, None
+                    if pending["stage"] == "NEW":
+                        rm = abs(price - c[i - 6]["close"]) / atr
+                        ok, _ = ImpulseMomentumEngine.immediate_entry(pending, price, atr, rm)
+                        if ok:
+                            mode = "IMMEDIATE"
+                            mid = (pending["hi"] + pending["lo"]) / 2.0
+                            anchor = mid - 0.3 * atr if d == "BUY" else mid + 0.3 * atr
+                        else:
+                            pending["stage"] = "WAIT_PULLBACK"
+                    if mode is None and pending["stage"] == "WAIT_PULLBACK" and i > pending["i"]:
+                        seg = c[pending["i"] + 1:i + 1]
+                        if seg:
+                            if d == "BUY":
+                                ext = max(pending["hi"], max(x["high"] for x in seg))
+                                pb = min(x["low"] for x in seg)
+                            else:
+                                ext = min(pending["lo"], min(x["low"] for x in seg))
+                                pb = max(x["high"] for x in seg)
+                            ok, _, _ = ImpulseMomentumEngine.pullback_entry(pending, ext, price, bar, c[i - 1])
+                            if ok:
+                                mode = "PULLBACK"
+                                anchor = pb - 0.3 * atr if d == "BUY" else pb + 0.3 * atr
+                    if mode is not None:
+                        entry = c[i + 1]["open"]
+                        plan = ImpulseMomentumEngine.build_trade(d, entry, atr, anchor)
+                        if plan is not None:
+                            trade = {
+                                "dir": d, "entry": entry, "sl0": plan["sl"], "sl": plan["sl"],
+                                "tp1": plan["tp1"], "tp2": plan["tp2"], "tp3": plan["tp3"], "risk": plan["risk"],
+                                "tp1_hit": False, "tp2_hit": False, "tp3_hit": False,
+                                "realized_r": 0.0, "remaining": 1.0, "i0": i + 1, "mode": mode,
+                                "kind": pending["kind"], "strength": pending["strength"],
+                                "counter": pending["counter"],
+                                "trail_ref": entry,
+                            }
+                        pending = None
+            i += 1
+
+        if trade is not None:
+            last = c[-1]
+            closed = self._finish(trade, last["close"], n - 1, "EndOfData")
+            trades.append(closed)
+        return self._summarize(symbol, c, trades)
+
+    def _manage(self, t: dict, bar: dict, atr: float, i: int, max_hold_bars: int) -> Optional[dict]:
+        d = t["dir"]
+        sign = 1 if d == "BUY" else -1
+        risk = t["risk"]
+        # 1) stop pehle (conservative)
+        if (d == "BUY" and bar["low"] <= t["sl"]) or (d == "SELL" and bar["high"] >= t["sl"]):
+            reason = ("Trail/BE Exit" if t["tp1_hit"] else "SL")
+            return self._finish(t, t["sl"], i, reason)
+        # 2) targets
+        if not t["tp1_hit"] and ((d == "BUY" and bar["high"] >= t["tp1"]) or (d == "SELL" and bar["low"] <= t["tp1"])):
+            t["tp1_hit"] = True
+            t["realized_r"] += 0.5 * Config.TP1_RR
+            t["remaining"] -= 0.5
+            t["sl"] = t["entry"]
+        if t["tp1_hit"] and not t["tp2_hit"] and ((d == "BUY" and bar["high"] >= t["tp2"]) or (d == "SELL" and bar["low"] <= t["tp2"])):
+            t["tp2_hit"] = True
+            t["realized_r"] += 0.3 * Config.TP2_RR
+            t["remaining"] -= 0.3
+            t["sl"] = t["tp1"]
+        if t["tp2_hit"] and not t["tp3_hit"] and ((d == "BUY" and bar["high"] >= t["tp3"]) or (d == "SELL" and bar["low"] <= t["tp3"])):
+            t["tp3_hit"] = True
+        # 3) runner trail
+        if t["tp1_hit"] and atr > 0:
+            t["trail_ref"] = max(t["trail_ref"], bar["high"]) if d == "BUY" else min(t["trail_ref"], bar["low"])
+            mult = Config.TRAIL_ATR_MULT_TIGHT if t["tp3_hit"] else Config.TRAIL_ATR_MULT
+            trail = t["trail_ref"] - sign * mult * atr
+            t["sl"] = max(t["sl"], trail) if d == "BUY" else min(t["sl"], trail)
+        if i - t["i0"] >= max_hold_bars:
+            return self._finish(t, bar["close"], i, "MaxHold")
+        return None
+
+    def _finish(self, t: dict, exit_price: float, i: int, reason: str) -> dict:
+        sign = 1 if t["dir"] == "BUY" else -1
+        risk = t["risk"]
+        rem_r = t["remaining"] * (sign * (exit_price - t["entry"]) / risk)
+        cost_r = (t["entry"] * self.cost_pct) / risk
+        r_total = t["realized_r"] + rem_r - cost_r
+        return {
+            "dir": t["dir"], "mode": t["mode"], "kind": t["kind"], "strength": t["strength"],
+            "counter": t["counter"], "entry": round(t["entry"], 4), "exit": round(exit_price, 4),
+            "bars": i - t["i0"], "reason": reason, "r": round(r_total, 3),
+            "tp1": t["tp1_hit"], "tp2": t["tp2_hit"], "tp3": t["tp3_hit"],
+        }
+
+    def _summarize(self, symbol: str, c: List[dict], trades: List[dict]) -> dict:
+        rs = [t["r"] for t in trades]
+        wins = [r for r in rs if r > 0]
+        losses = [r for r in rs if r < 0]
+        balance, peak, max_dd = 1000.0, 1000.0, 0.0
+        curve = []
+        for r in rs:
+            balance *= (1.0 + r * self.risk_pct / 100.0)
+            peak = max(peak, balance)
+            max_dd = max(max_dd, (peak - balance) / peak * 100.0)
+            curve.append(round(balance, 2))
+        gross_w, gross_l = sum(wins), abs(sum(losses))
+        days = max(1.0, (c[-1]["timestamp"] - c[0]["timestamp"]) / 86400.0)
+
+        def bucket(key):
+            agg = {}
+            for t in trades:
+                a = agg.setdefault(str(t[key]), {"trades": 0, "net_r": 0.0, "wins": 0})
+                a["trades"] += 1
+                a["net_r"] = round(a["net_r"] + t["r"], 3)
+                a["wins"] += 1 if t["r"] > 0 else 0
+            return agg
+
+        summary = {
+            "symbol": symbol, "days": round(days, 1), "candles": len(c), "trades": len(trades),
+            "trades_per_month": round(len(trades) / (days / 30.0), 1),
+            "win_rate_pct": round(len(wins) / len(trades) * 100, 1) if trades else 0.0,
+            "avg_r": round(sum(rs) / len(rs), 3) if rs else 0.0,
+            "profit_factor": round(gross_w / gross_l, 2) if gross_l > 0 else None,
+            "net_r": round(sum(rs), 2),
+            "final_balance_from_1000": round(balance, 2),
+            "max_drawdown_pct": round(max_dd, 2),
+            "buy_hold_pct": round((c[-1]["close"] / c[0]["close"] - 1.0) * 100.0, 2),
+            "by_direction": bucket("dir"), "by_mode": bucket("mode"), "by_kind": bucket("kind"),
+            "counter_trend": bucket("counter"),
+            "warning": ("Sample chhota hai (<30 trades): result par bharosa mat karein."
+                        if len(trades) < 30 else ""),
+        }
+        return {"summary": summary, "equity_tail": curve[-40:], "last_trades": trades[-25:]}
+
+    def run(self, symbol: str, days: int = 180) -> dict:
+        logger.info(f"🧪 Impulse backtest start {symbol} {days}d")
+        candles = fetch_klines_rest(symbol, "15m", days)
+        res = self.run_on_candles(symbol, candles)
+        logger.info(f"🧪 Impulse backtest done {symbol}: {res.get('summary', res)}")
+        return res
+
+
+# =====================================================================
 # CORE ORCHESTRATOR
 # =====================================================================
 class AIOrchestrator:
@@ -2563,6 +3238,8 @@ class AIOrchestrator:
         self.dynamic_sl = DynamicStopLoss(self.topology)
         self.health_engine = TradeHealthEngine(self.topology, self.cache)
         self.sizing_engine = PositionSizingEngine(self.memory)
+        self.impulse = ImpulseMomentumEngine(self.topology)
+        self.backtest_state = {"running": False, "results": {}, "error": ""}
 
         self.telegram = TelegramPipeline(orch=self)
         if getattr(self.signal_engine, "xray_brain", None) is not None:
@@ -2640,7 +3317,8 @@ class AIOrchestrator:
                     'health': 100, 'regime': t.get('regime', 'V10_INST'),
                     'signal_token': t.get('signal_token'),
                     'quantity': float(t.get('quantity', 0) or 0),
-                    'risk_usd': float(t.get('risk_usd', 0) or 0)
+                    'risk_usd': float(t.get('risk_usd', 0) or 0),
+                    'runner': bool(t.get('runner', False))
                 }
         timestamps = self.db.get_recent_signal_timestamps(86400)
         self.signal_timestamps = deque(timestamps[-100:], maxlen=100)
@@ -2770,6 +3448,11 @@ class AIOrchestrator:
                     if not has_open_trade:
                         self._send_final_signal(signal)
 
+        if self.topology.candle_just_closed[300].get(asset, False):
+            self._run_fast_track(asset, price)
+            with self.trade_lock:
+                has_open_trade = any(t['asset'] == asset for t in self.active_trades.values())
+
         if self.topology.candle_just_closed[900].get(asset, False):
             self._update_indicators(asset, price)
             if has_open_trade:
@@ -2833,7 +3516,7 @@ class AIOrchestrator:
                 self.db.log_rejected(asset, price, score, corr_reason,
                                      self.asset_state[asset]["volatility"],
                                      breakdown.get("Regime", "V10_INST"),
-                                     "CorrelationShield", json.dumps(breakdown),
+                                     "CorrelationShield", score_breakdown=json.dumps(breakdown),
                                      status="REJECTED", direction=direction)
                 self.memory.update_state({"rejected_signals_count": 1})
                 return
@@ -2843,7 +3526,7 @@ class AIOrchestrator:
                 self.db.log_rejected(asset, price, score, f"Portfolio heat {heat_pct}% > cap {Config.MAX_PORTFOLIO_HEAT_PCT}%",
                                      self.asset_state[asset]["volatility"],
                                      breakdown.get("Regime", "V10_INST"),
-                                     "PortfolioHeat", json.dumps(breakdown),
+                                     "PortfolioHeat", score_breakdown=json.dumps(breakdown),
                                      status="REJECTED", direction=direction)
                 self.memory.update_state({"rejected_signals_count": 1})
                 return
@@ -2852,7 +3535,7 @@ class AIOrchestrator:
                 self.db.log_rejected(asset, price, score, "Global daily limit reached",
                                      self.asset_state[asset]["volatility"],
                                      breakdown.get("Regime", "V10_INST"),
-                                     "DailyLimit", json.dumps(breakdown),
+                                     "DailyLimit", score_breakdown=json.dumps(breakdown),
                                      status="REJECTED", direction=direction)
                 self.memory.update_state({"rejected_signals_count": 1})
                 return
@@ -2861,7 +3544,7 @@ class AIOrchestrator:
                 self.db.log_rejected(asset, price, score, f"Asset cooldown ({Config.ASSET_COOLDOWN_HOURS}h)",
                                      self.asset_state[asset]["volatility"],
                                      breakdown.get("Regime", "V10_INST"),
-                                     "Cooldown", json.dumps(breakdown),
+                                     "Cooldown", score_breakdown=json.dumps(breakdown),
                                      status="REJECTED", direction=direction)
                 self.memory.update_state({"rejected_signals_count": 1})
                 return
@@ -2896,13 +3579,146 @@ class AIOrchestrator:
             self.memory.update_state({"total_signals_generated": 1})
             logger.info(f"⏳ Added to 5m Verification Queue: {asset} {direction} @ {price:.2f} | Score: {score} ({status})")
 
+    def _log_fast_reject(self, asset, price, direction, reason, gate, strength, extra=None):
+        """Impulse mila par kisi gate ne roka: dashboard funnel ke liye ek baar log karo."""
+        if not self.impulse.log_gate_once(asset, gate):
+            return
+        try:
+            self.db.log_rejected(
+                asset=asset, price=price, score=int(strength), reason=f"Impulse blocked: {reason}",
+                volatility=self.asset_state[asset]["volatility"], regime="IMPULSE",
+                gate_name=gate, score_breakdown=json.dumps(extra or {}), status="REJECTED",
+                direction=direction or ""
+            )
+            self.memory.update_state({"rejected_signals_count": 1})
+        except Exception as e:
+            logger.error(f"fast reject log error: {e}")
+
+    def _run_fast_track(self, asset, price):
+        """5m candle close par: impulse scan -> entry decision -> gates -> signal (5m queue bypass)."""
+        if not Config.FAST_TRACK_ENABLED:
+            return
+        try:
+            self.impulse.on_candle_close(asset, 300, price)
+            if self.topology.candle_just_closed[900].get(asset, False):
+                self.impulse.on_candle_close(asset, 900, price)
+
+            with self.trade_lock:
+                if any(t['asset'] == asset for t in self.active_trades.values()):
+                    return
+
+            mcb_active, _ = self.is_mcb_tripped()
+            daily_active, _ = self.is_daily_cb_active()
+            weekly_active, _ = self.is_weekly_cb_active()
+            if mcb_active or daily_active or weekly_active:
+                self.impulse._note(asset, "Circuit breaker active: fast-track paused")
+                return
+
+            dec = self.impulse.decide_entry(asset, price)
+            if not dec:
+                return
+            direction = dec.get("direction") or (dec.get("imp") or {}).get("direction")
+            strength = (dec.get("imp") or {}).get("strength", 0)
+            if not dec.get("ok"):
+                self._log_fast_reject(asset, price, direction, dec.get("reason", "blocked"),
+                                      dec.get("gate", "ImpulseGate"), strength)
+                return
+
+            if not self._signal_limit_ok():
+                self._log_fast_reject(asset, price, direction, "Global daily limit reached", "DailyLimit", strength)
+                return
+            since_last = time.time() - self.asset_last_signal.get(asset, 0)
+            if since_last < Config.FAST_ASSET_COOLDOWN_SECONDS:
+                self._log_fast_reject(asset, price, direction,
+                                      f"Asset cooldown ({int(Config.FAST_ASSET_COOLDOWN_SECONDS / 60)}m)",
+                                      "Cooldown", strength)
+                return
+            corr_ok, corr_reason = self._correlation_shield_ok(asset, direction)
+            if not corr_ok:
+                self._log_fast_reject(asset, price, direction, corr_reason, "CorrelationShield", strength)
+                return
+            heat_ok, heat_pct = self.sizing_engine.portfolio_heat_ok(self.active_trades)
+            if not heat_ok:
+                self._log_fast_reject(asset, price, direction,
+                                      f"Portfolio heat {heat_pct}% > cap {Config.MAX_PORTFOLIO_HEAT_PCT}%",
+                                      "PortfolioHeat", strength)
+                return
+
+            sizing = self.sizing_engine.calculate(price, dec["sl"])
+            if sizing.get("quantity", 0) <= 0:
+                self._log_fast_reject(asset, price, direction, "Invalid position size", "Sizing", strength)
+                return
+
+            score = int(round(strength))
+            tier = "EXTREME" if score >= 80 else ("HIGH" if score >= 65 else "VALID")
+            token = f"V11-{asset}-{int(time.time() * 1000)}"
+            trade_id = self.db.generate_trade_id()
+            logic = (f"{dec['kind']} {dec['mode']} | str:{score} | HTF:{dec['bias']:+d}"
+                     f"{' counter-trend' if dec['counter'] else ''} | ATR15:{dec['atr']:.2f}")
+            breakdown = {"Regime": "IMPULSE", "Kind": dec["kind"], "Mode": dec["mode"],
+                         "Strength": score, "HTFBias": dec["bias"], "CounterTrend": dec["counter"],
+                         "Total": score, "Direction": direction}
+            signal = {
+                'asset': asset, 'direction': direction, 'entry': price,
+                'sl': dec['sl'], 'tp1': dec['tp1'], 'tp2': dec['tp2'], 'tp3': dec['tp3'],
+                'sqs': score, 'session': InstitutionalSignalEngine.get_ist_session()[0],
+                'patterns': {dec['kind']: 1}, 'logic': logic,
+                'news': self.news.last_news.get('title', '')[:100],
+                'volatility': self.asset_state[asset]["volatility"],
+                'regime': 'IMPULSE', 'htf_trend': self.asset_state[asset]["htf_trend"],
+                'news_score': self.asset_state[asset]["news_sentiment"],
+                'score': score, 'confidence': tier,
+                'dynamic_min_sqs': int(Config.IMPULSE_MIN_STRENGTH),
+                'signal_type': 'V11_IMPULSE', 'signal_token': token, 'trade_id': trade_id,
+                'score_breakdown': json.dumps(breakdown),
+                'quantity': sizing["quantity"], 'risk_usd': sizing["risk_usd"],
+                'fast_track': True, 'runner': True,
+            }
+            self.impulse.mark_fired(asset)
+            self.memory.update_state({"total_signals_generated": 1})
+            self.db.log_observation(
+                asset=asset, price=price, direction=direction, score=score, status="IMPULSE",
+                reason=logic, breakdown=breakdown, volatility=self.asset_state[asset]["volatility"]
+            )
+            logger.info(f"🚀 FAST-TRACK SIGNAL: {asset} {direction} @ {price:.2f} | {logic}")
+            self._send_final_signal(signal)
+        except Exception as e:
+            logger.error(f"Fast-track error {asset}: {e}", exc_info=True)
+
+    def run_impulse_backtest(self, symbol: str, days: int) -> bool:
+        """Background thread mein backtest (ek samay par sirf ek)."""
+        st = self.backtest_state
+        if st.get("running"):
+            return False
+        st.update({"running": True, "symbol": symbol, "days": days,
+                   "started": int(time.time()), "finished": 0, "error": ""})
+
+        def _job():
+            try:
+                st["results"][symbol] = ImpulseBacktester().run(symbol, days)
+            except Exception as e:
+                st["error"] = str(e)
+                logger.error(f"Backtest error: {e}", exc_info=True)
+            finally:
+                st["running"] = False
+                st["finished"] = int(time.time())
+
+        threading.Thread(target=_job, daemon=True).start()
+        return True
+
     def _send_final_signal(self, signal):
         try:
             asset = signal['asset']
             direction = signal['direction']
             price = signal['entry']
-            atr = self.topology.get_atr(asset, period=14, tf=900) or (price * 0.008)
-            sl, tp1, tp2, tp3, risk, rr = self.dynamic_sl.calculate(asset, direction, price, atr)
+            if signal.get('fast_track'):
+                sl, tp1, tp2, tp3 = signal['sl'], signal['tp1'], signal['tp2'], signal['tp3']
+                risk = abs(price - sl)
+                rr = Config.IMPULSE_TP3_RR
+            else:
+                atr = self.topology.get_atr(asset, period=14, tf=900) or (price * 0.008)
+                sl, tp1, tp2, tp3, risk, rr = self.dynamic_sl.calculate(asset, direction, price, atr)
+            runner = bool(signal.get('runner'))
 
             sqs = signal['sqs']
             session = signal['session']
@@ -2923,6 +3739,10 @@ class AIOrchestrator:
             breakdown = signal.get('score_breakdown', '')
             qty = signal.get('quantity', 0.0)
             risk_usd = signal.get('risk_usd', 0.0)
+            if not signal.get('fast_track'):
+                sizing_now = self.sizing_engine.calculate(price, sl)
+                qty = sizing_now.get('quantity', qty)
+                risk_usd = sizing_now.get('risk_usd', risk_usd)
 
             self.db.log_trade(trade_id, asset, direction, price, sl, tp1, tp2, tp3, total_score, confidence,
                               list(patterns.keys()), logic, volatility, regime, htf_trend,
@@ -2936,14 +3756,14 @@ class AIOrchestrator:
                     'tp1': tp1, 'tp2': tp2, 'tp3': tp3, 'tp1_hit': False, 'tp2_hit': False,
                     'score': total_score, 'status': 'open', 'signal_type': st,
                     'regime': regime, 'signal_token': token, 'entry_time': int(time.time()),
-                    'quantity': qty, 'risk_usd': risk_usd
+                    'quantity': qty, 'risk_usd': risk_usd, 'runner': runner
                 })
 
             self.telegram.fire_signal(
                 asset=asset, direction=direction, price=price, sl=sl,
                 tp1=tp1, tp2=tp2, tp3=tp3, logic=logic, news=news,
                 score=total_score, trade_id=trade_id, session=session,
-                rr=rr, regime=regime, signal_token=token, tier=confidence, quantity=qty
+                rr=rr, regime=regime, signal_token=token, tier=confidence, quantity=qty, runner=runner
             )
 
             self.asset_last_signal[asset] = time.time()
@@ -2957,7 +3777,8 @@ class AIOrchestrator:
                     'tp1_hit': False, 'tp2_hit': False,
                     'entry_time': int(time.time()),
                     'health': 100, 'regime': regime, 'signal_token': token,
-                    'quantity': qty, 'risk_usd': risk_usd
+                    'quantity': qty, 'risk_usd': risk_usd,
+                    'runner': runner, 'tp3_hit': False
                 }
             self.memory.update_state({"accepted_signals_count": 1})
             logger.info(f"✅ FINAL v10 SIGNAL FIRED: {asset} {direction} @ {price:.2f} | TP1:{tp1:.2f} TP2:{tp2:.2f} TP3:{tp3:.2f}")
@@ -3007,19 +3828,35 @@ class AIOrchestrator:
                             if struct_sl < trade['sl']:
                                 trade['sl'] = struct_sl
 
+                if trade.get('runner'):
+                    if not trade.get('tp3_hit') and ((d == 'BUY' and price >= tp3) or (d == 'SELL' and price <= tp3)):
+                        trade['tp3_hit'] = True
+                        self.telegram.fire_partial_tp(tid, asset, d, "TP3 Reached (Runner Trailing Tight)", price, trade['sl'])
+                    if trade.get('tp1_hit'):
+                        atr_t = self.topology.get_atr(asset, period=14, tf=900) or (entry * 0.006)
+                        mult = Config.TRAIL_ATR_MULT_TIGHT if trade.get('tp3_hit') else Config.TRAIL_ATR_MULT
+                        if d == 'BUY':
+                            trail = price - mult * atr_t
+                            if trail > trade['sl']:
+                                trade['sl'] = trail
+                        else:
+                            trail = price + mult * atr_t
+                            if trail < trade['sl']:
+                                trade['sl'] = trail
+
                 if d == 'BUY':
                     if price <= trade['sl']:
                         raw_move = price - entry
                         reason = "TP2 Trail Hit (Profit)" if trade.get('tp2_hit') else ("TP1 Breakeven Exit (Win)" if trade.get('tp1_hit') else "SL Hit")
                         to_close.append((tid, price, raw_move, reason))
-                    elif price >= tp3:
+                    elif price >= tp3 and not trade.get('runner'):
                         to_close.append((tid, price, price - entry, "TP3 Moon Target Hit 🚀"))
                 else:
                     if price >= trade['sl']:
                         raw_move = entry - price
                         reason = "TP2 Trail Hit (Profit)" if trade.get('tp2_hit') else ("TP1 Breakeven Exit (Win)" if trade.get('tp1_hit') else "SL Hit")
                         to_close.append((tid, price, raw_move, reason))
-                    elif price <= tp3:
+                    elif price <= tp3 and not trade.get('runner'):
                         to_close.append((tid, price, entry - price, "TP3 Moon Target Hit 🚀"))
 
             for tid, exit_p, raw_move, reason in to_close:
@@ -3167,9 +4004,10 @@ class AIOrchestrator:
         self.stream = BinancePublicStream(self._on_price)
         self.stream.start()
         self.telegram.send_message(
-            "🏛️ <b>AlphaBot v10.0 FINAL Online</b>\n"
+            "🏛️ <b>AlphaBot v11.0 PRO Online</b>\n"
             "✅ Backtest + Position Sizing + Daily/Weekly CB Active\n"
-            "✅ OI 4-Quadrant + Funding + TP1/TP2/TP3 Scale-Out Active"
+            "✅ OI 4-Quadrant + Funding + TP1/TP2/TP3 Scale-Out Active\n"
+            "⚡ Impulse Fast-Track + Runner Trailing + Impulse Radar Active"
         )
         last_news = 0
         while True:
@@ -3243,35 +4081,120 @@ class AIOrchestrator:
 def start_health_server(orchestrator):
     port = int(os.environ.get("PORT", 10000))
 
+    def _token_ok(token: str) -> bool:
+        return bool(Config.DASHBOARD_TOKEN) and hmac.compare_digest(str(token or ""), Config.DASHBOARD_TOKEN)
+
+    def _ctl_form(action: str, label: str, extra: Optional[dict] = None) -> str:
+        if not Config.DASHBOARD_TOKEN:
+            return "<span style='color:#777;font-size:11px'>(DASHBOARD_TOKEN set karein)</span>"
+        hidden = "".join(
+            f"<input type='hidden' name='{html.escape(str(k))}' value='{html.escape(str(v))}'>"
+            for k, v in (extra or {}).items())
+        return (f"<form method='post' action='{action}' style='display:inline'>{hidden}"
+                f"<input type='password' name='token' placeholder='token' style='width:64px;font-size:11px'> "
+                f"<button class='btn' type='submit' style='border:0;cursor:pointer'>{label}</button></form>")
+
     class H(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
 
-        def do_GET(self):
-            if self.path.startswith('/reset_mcb'):
-                orchestrator.reset_mcb()
-                self.send_response(302)
-                self.send_header('Location', '/')
-                self.end_headers()
-                return
+        def _json(self, payload, status=200):
+            body = json.dumps(payload, indent=2, default=str).encode()
+            self.send_response(status)
+            self.send_header("Content-type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
 
-            if self.path.startswith('/close_trade'):
+        def _api_state(self):
+            mem = orchestrator.memory.get_or_create_state()
+            with orchestrator.trade_lock:
+                trades = [dict(t) for t in orchestrator.active_trades.values()]
+            mcb = orchestrator.is_mcb_tripped()
+            dcb = orchestrator.is_daily_cb_active()
+            wcb = orchestrator.is_weekly_cb_active()
+            return {
+                "version": "11.0-PRO",
+                "uptime_s": int(time.time() - orchestrator.start_time),
+                "assets": {a: dict(orchestrator.asset_state.get(a, {})) for a in Config.ASSETS},
+                "active_trades": trades,
+                "pending": len(orchestrator.pending_queue.pending),
+                "radar": orchestrator.impulse.radar(),
+                "circuit_breakers": {"mcb": mcb, "daily": dcb, "weekly": wcb},
+                "memory": {k: mem.get(k) for k in ("accepted_signals_count", "rejected_signals_count",
+                                                   "total_trades_closed", "total_wins", "total_losses", "total_pnl")},
+            }
+
+        def do_POST(self):
+            try:
+                length = int(self.headers.get('Content-Length', 0) or 0)
+            except ValueError:
+                length = 0
+            raw = self.rfile.read(min(max(length, 0), 4096)).decode('utf-8', 'ignore')
+            form = urllib.parse.parse_qs(raw)
+            if not _token_ok(form.get('token', [''])[0]):
+                self.send_response(403)
+                self.send_header("Content-type", "text/plain; charset=utf-8")
+                self.end_headers()
+                self.wfile.write("Forbidden: token galat ya DASHBOARD_TOKEN set nahi hai.".encode())
+                return
+            path_only = self.path.split('?')[0]
+            if path_only == '/reset_mcb':
+                orchestrator.reset_mcb()
+            elif path_only == '/close_trade':
                 try:
-                    query = urllib.parse.urlparse(self.path).query
-                    params = urllib.parse.parse_qs(query)
-                    tid = int(params.get('id', [0])[0])
+                    tid = int(form.get('id', ['0'])[0])
                     with orchestrator.trade_lock:
                         trade = orchestrator.active_trades.get(tid)
                         if trade:
-                            asset = trade['asset']
-                            curr = orchestrator.asset_state.get(asset, {}).get("price") or trade['entry']
+                            curr = orchestrator.asset_state.get(trade['asset'], {}).get("price") or trade['entry']
                             raw_move = (curr - trade['entry']) if trade['direction'] == 'BUY' else (trade['entry'] - curr)
                             orchestrator._close_trade(tid, curr, raw_move, "ManualDashboardClose")
                 except Exception as e:
                     logger.error(f"Manual close error: {e}")
-                self.send_response(302)
-                self.send_header('Location', '/')
+            self.send_response(303)
+            self.send_header('Location', '/')
+            self.end_headers()
+
+        def do_GET(self):
+            path_only = self.path.split('?')[0]
+
+            if path_only in ('/reset_mcb', '/close_trade'):
+                self.send_response(405)
+                self.send_header("Content-type", "text/plain; charset=utf-8")
                 self.end_headers()
+                self.wfile.write("Yeh action ab sirf dashboard ke form (POST + token) se chalega.".encode())
+                return
+
+            if path_only == '/api/state':
+                self._json(self._api_state())
+                return
+
+            if path_only == '/api/diagnostics':
+                self._json({
+                    "funnel_24h": orchestrator.db.get_rejection_funnel(24),
+                    "radar": orchestrator.impulse.radar(),
+                })
+                return
+
+            if path_only in ('/backtest', '/backtest/result'):
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                if Config.DASHBOARD_TOKEN and not _token_ok(q.get('token', [''])[0]):
+                    self._json({"error": "token required (?token=...)"}, 403)
+                    return
+                if path_only == '/backtest/result':
+                    self._json(orchestrator.backtest_state)
+                    return
+                symbol = q.get('symbol', ['BTCUSDT'])[0].upper()
+                if symbol not in Config.BACKTEST_SYMBOLS:
+                    self._json({"error": f"symbol must be one of {Config.BACKTEST_SYMBOLS}"}, 400)
+                    return
+                try:
+                    days = max(30, min(365, int(q.get('days', ['180'])[0])))
+                except ValueError:
+                    days = 180
+                started = orchestrator.run_impulse_backtest(symbol, days)
+                self._json({"status": "started" if started else "already_running",
+                            "result_url": "/backtest/result"})
                 return
 
             if self.path == '/rejections':
@@ -3315,13 +4238,14 @@ def start_health_server(orchestrator):
                 daily_active, daily_min = orchestrator.is_daily_cb_active()
                 weekly_active, weekly_min = orchestrator.is_weekly_cb_active()
                 
+                reset_form = _ctl_form('/reset_mcb', 'Reset')
                 cb_status = "🟢 All CB Normal"
                 if mcb_active:
-                    cb_status = f"🔴 MCB TRIPPED ({mcb_min}m left) <a href='/reset_mcb' class='btn'>Reset</a>"
+                    cb_status = f"🔴 MCB TRIPPED ({mcb_min}m left) {reset_form}"
                 elif daily_active:
-                    cb_status = f"🔴 Daily CB ({daily_min}m left) <a href='/reset_mcb' class='btn'>Reset</a>"
+                    cb_status = f"🔴 Daily CB ({daily_min}m left) {reset_form}"
                 elif weekly_active:
-                    cb_status = f"🔴 Weekly CB ({weekly_min}m left) <a href='/reset_mcb' class='btn'>Reset</a>"
+                    cb_status = f"🔴 Weekly CB ({weekly_min}m left) {reset_form}"
 
                 asset_cards_html = ""
                 for a in Config.ASSETS:
@@ -3361,7 +4285,7 @@ def start_health_server(orchestrator):
                         pnl_pct = (pnl / trade['entry'] * 100) if trade['entry'] else 0
                         cls = "g" if pnl >= 0 else "r"
                         tp_status = "TP2 Locked 🔒" if trade.get('tp2_hit') else ("TP1 Hit (BE) 🛡️" if trade.get('tp1_hit') else "Open (Waiting TP1)")
-                        btn = f"<a href='/close_trade?id={tid}' class='btn'>Close</a>"
+                        btn = _ctl_form('/close_trade', 'Close', {'id': tid})
                         active_rows += (
                             f"<tr><td>#{tid}</td><td><b>{trade['asset']}</b></td><td>{trade['direction']}</td>"
                             f"<td>${trade['entry']:,.2f}</td><td>${curr:,.2f}</td><td>${trade['sl']:,.2f}</td>"
@@ -3384,8 +4308,48 @@ def start_health_server(orchestrator):
                 if not obs_rows:
                     obs_rows = "<tr><td colspan='7' style='color:#777'>Waiting for next 15m candle close evaluation...</td></tr>"
 
+                radar = orchestrator.impulse.radar()
+                radar_rows = ""
+                for a_sym in Config.ASSETS:
+                    rr_ = radar.get(a_sym, {})
+                    s5_ = rr_.get("scan", {}).get("5m", {})
+                    s15_ = rr_.get("scan", {}).get("15m", {})
+                    act_ = rr_.get("active")
+                    note_ = rr_.get("note")
+                    act_txt = (f"{act_['direction']} {act_['kind']} [{act_['stage']}] str {act_['strength']} ({act_['age_min']}m)"
+                               if act_ else "-")
+                    note_txt = html.escape(note_["text"]) if note_ else "-"
+                    radar_rows += (
+                        f"<tr><td><b>{a_sym}</b></td>"
+                        f"<td>{s5_.get('range_atr', '-')} / {s5_.get('vol_ratio', '-')}x</td>"
+                        f"<td>{s15_.get('range_atr', '-')} / {s15_.get('vol_ratio', '-')}x</td>"
+                        f"<td>{s15_.get('thrust_atr', '-')}</td><td>{act_txt}</td>"
+                        f"<td style='text-align:left'>{note_txt}</td></tr>")
+                p15 = Config.IMPULSE_PARAMS[900]
+                p5 = Config.IMPULSE_PARAMS[300]
+                radar_html = (
+                    "<h2>⚡ Impulse Radar (bot chup kyun hai?)</h2>"
+                    f"<div style='font-size:12px;color:#8b949e;margin-bottom:6px'>Trigger: 15m bar range &ge; {p15['range_mult']}x ATR "
+                    f"(5m: {p5['range_mult']}x) + body &ge; {p15['body_ratio']} + volume &ge; {p15['vol_mult']}x ya breakout. "
+                    f"Thrust: 4 bar ka net move &ge; {p15['thrust_mult']}x ATR.</div>"
+                    "<div class='table-wrap'><table><tr><th>Asset</th><th>5m Range/ATR · Vol</th><th>15m Range/ATR · Vol</th>"
+                    "<th>15m Thrust (ATR)</th><th>Active Impulse</th><th>Last Decision</th></tr>"
+                    f"{radar_rows}</table></div>")
+
+                fun = orchestrator.db.get_rejection_funnel(24)
+                gate_rows = "".join(f"<tr><td style='text-align:left'>{html.escape(str(g['gate']))}</td><td>{g['count']}</td></tr>"
+                                    for g in fun.get("gates", [])) or "<tr><td colspan='2' style='color:#777'>No data yet</td></tr>"
+                reason_rows = "".join(f"<tr><td style='text-align:left'>{html.escape(str(r['reason']))}</td><td>{r['count']}</td></tr>"
+                                      for r in fun.get("reasons", [])) or "<tr><td colspan='2' style='color:#777'>No data yet</td></tr>"
+                funnel_html = (
+                    "<h2>🧯 Signal Funnel (pichhle 24h: kaun sa gate sabse zyada rok raha hai)</h2>"
+                    "<div class='two-col'>"
+                    f"<div class='table-wrap'><table><tr><th>Gate</th><th>Count</th></tr>{gate_rows}</table></div>"
+                    f"<div class='table-wrap'><table><tr><th>Top Reasons</th><th>Count</th></tr>{reason_rows}</table></div>"
+                    "</div>")
+
                 page = f"""<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AlphaBot v10.0 FINAL</title><meta http-equiv="refresh" content="15">
+<title>AlphaBot v11.0 PRO</title><meta http-equiv="refresh" content="15">
 <style>
 body{{font-family:'Segoe UI',Roboto,Arial,sans-serif;background:#0b0e14;color:#e6edf3;margin:0;padding:14px}}
 .header{{display:flex;justify-content:space-between;align-items:center;background:#161b22;padding:14px 18px;border-radius:10px;border:1px solid #30363d;margin-bottom:14px;flex-wrap:wrap;gap:8px}}
@@ -3410,9 +4374,10 @@ th{{background:#21262d;color:#8b949e;font-weight:600}}
 .status-REJECTED{{color:#f85149}} .status-NO-SETUP{{color:#8b949e}} .status-WATCH{{color:#d29922}}
 .status-VALID{{color:#3fb950}} .status-HIGH{{color:#58a6ff}} .status-EXTREME{{color:#bc8cff}}
 .links a{{color:#58a6ff;margin-right:15px;text-decoration:none;font-size:13px}}
+.two-col{{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}}
 </style></head><body>
 <div class="header">
-  <h1>🏛️ AlphaBot v10.0 FINAL – SMC + Scale-Out + CB Shield</h1>
+  <h1>🏛️ AlphaBot v11.0 PRO – SMC + Scale-Out + CB Shield</h1>
   <div style="font-size:13px">🟢 <b>Online ({uptime_str})</b> | 🕒 IST: <b>{session_name}</b> | {cb_status} | 😨 F&G: <b>{orchestrator.news.fear_greed}</b></div>
 </div>
 <div class="stats-bar">
@@ -3423,6 +4388,7 @@ th{{background:#21262d;color:#8b949e;font-weight:600}}
   <div class="stat-box"><div>Cumulative Move (PnL)</div><div class="val {'g' if mem.get('total_pnl', 0) >= 0 else 'r'}">${mem.get('total_pnl', 0.0):+,.2f}</div></div>
 </div>
 <div class="cards">{asset_cards_html}</div>
+{radar_html}{funnel_html}
 <h2>⏳ 5m Pending Verification Queue (+ OrderBook Wall Check)</h2>
 <div class="table-wrap"><table><tr><th>Asset</th><th>Direction</th><th>Trigger Price</th><th>Score</th><th>Tier</th><th>Status</th></tr>{pending_rows}</table></div>
 <h2>⚡ Active Open Trades (3-Tier Scale-Out: TP1 / TP2 / TP3)</h2>
@@ -3432,6 +4398,10 @@ th{{background:#21262d;color:#8b949e;font-weight:600}}
 <div class="links">
   <a href="/observations" target="_blank">📄 View Observations JSON</a>
   <a href="/rejections" target="_blank">📄 View Rejections JSON</a>
+  <a href="/api/state" target="_blank">🧩 API State</a>
+  <a href="/api/diagnostics" target="_blank">🩺 Diagnostics</a>
+  <a href="/backtest?symbol=BTCUSDT&days=180" target="_blank">🧪 Run Backtest (BTC 180d)</a>
+  <a href="/backtest/result" target="_blank">📈 Backtest Result</a>
 </div>
 </body></html>"""
                 self.wfile.write(page.encode())
@@ -3439,17 +4409,23 @@ th{{background:#21262d;color:#8b949e;font-weight:600}}
                 self.send_response(200)
                 self.send_header("Content-type", "application/json")
                 self.end_headers()
-                self.wfile.write(json.dumps({"status": "online", "version": "10.0-FINAL"}).encode())
+                self.wfile.write(json.dumps({"status": "online", "version": "11.0-PRO"}).encode())
 
         def do_HEAD(self):
             self.send_response(200)
             self.end_headers()
 
-    httpd = HTTPServer(("0.0.0.0", port), H)
+    httpd = ThreadingHTTPServer(("0.0.0.0", port), H)
+    httpd.daemon_threads = True
     logger.info(f"🌐 Health & Dashboard server listening on port {port}")
     httpd.serve_forever()
 
 
 if __name__ == "__main__":
-    bot = AIOrchestrator()
-    bot.run()
+    if len(sys.argv) >= 2 and sys.argv[1] == "--backtest":
+        sym = sys.argv[2].upper() if len(sys.argv) > 2 else "BTCUSDT"
+        nd = int(sys.argv[3]) if len(sys.argv) > 3 else 180
+        print(json.dumps(ImpulseBacktester().run(sym, nd), indent=2))
+    else:
+        bot = AIOrchestrator()
+        bot.run()
