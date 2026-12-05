@@ -4265,7 +4265,7 @@ class AIOrchestrator:
                                       "PortfolioHeat", strength)
                 return
 
-        sizing = self.sizing_engine.calculate(
+            sizing = self.sizing_engine.calculate(
             entry=price,
             sl=dec["sl"],
             symbol=asset,
