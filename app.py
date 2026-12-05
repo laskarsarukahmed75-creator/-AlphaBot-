@@ -915,16 +915,27 @@ class CryptoNewsScanner:
 # =====================================================================
 # WEBSOCKET & INSTITUTIONAL DATA STREAM
 # =====================================================================
+import math
+
+
 class BinanceFuturesStream:
     def __init__(self, mongo_db=None):
-        self.symbols = [s.lower() for s in Config.ASSETS]
+        self.symbols = [str(s).lower() for s in Config.ASSETS]
         self.ws = None
         self.running = False
         self.mongo = mongo_db
+        self.session = requests.Session()
+        self.session.headers.update({"User-Agent": "AlphaBot-Engine/11.0-PRO"})
         self.data = {
-            'open_interest': {}, 'funding_rate': {}, 'ob_imbalance': {},
-            'liquidations': deque(maxlen=200), 'cvd': {}, 'last_trade': {}
+            "open_interest": {s: 0.0 for s in self.symbols},
+            "funding_rate": {s: 0.0 for s in self.symbols},
+            "ob_imbalance": {s: 1.0 for s in self.symbols},
+            "liquidations": deque(maxlen=200),
+            "cvd": {s: 0.0 for s in self.symbols},
+            "last_trade": {s: 0.0 for s in self.symbols},
         }
+        self._last_agg_trade_time = {s: 0.0 for s in self.symbols}
+        self._last_spot_price = {s: None for s in self.symbols}
         self.oi_history = {s: deque(maxlen=12) for s in self.symbols}
         self.lock = threading.Lock()
         self.reconnect_count = 0
@@ -932,17 +943,37 @@ class BinanceFuturesStream:
         self.last_ping = time.time()
         self.running_metrics = False
 
+    def _sleep_interruptible(self, total_seconds: float, check_metrics: bool = False):
+        deadline = time.monotonic() + max(0.0, float(total_seconds))
+        while time.monotonic() < deadline:
+            if not self.running or (check_metrics and not self.running_metrics):
+                return
+            time.sleep(min(0.5, deadline - time.monotonic()))
+
+    @staticmethod
+    def _safe_float(val, default: float = 0.0) -> float:
+        try:
+            num = float(val)
+            return num if math.isfinite(num) else default
+        except (TypeError, ValueError):
+            return default
+
     def start(self):
         if self.thread and self.thread.is_alive():
             return
         self.running = True
         self.running_metrics = True
-        if self.mongo and self.mongo.db is not None:
+        if self.mongo and getattr(self.mongo, "db", None) is not None:
             for s in self.symbols:
-                restored = self.mongo.load_cvd_state(s)
-                if restored:
-                    self.data['cvd'][s] = restored
-                    logger.info(f"🔁 Restored CVD for {s}: {restored:+.2f}")
+                try:
+                    restored = self.mongo.load_cvd_state(s)
+                    val = self._safe_float(restored, 0.0)
+                    if val != 0.0:
+                        with self.lock:
+                            self.data["cvd"][s] = val
+                        logger.info(f"🔁 Restored CVD for {s}: {val:+.2f}")
+                except Exception as e:
+                    logger.error(f"CVD restore error for {s}: {e}")
 
         self.thread = threading.Thread(target=self._ws_loop, daemon=True)
         self.thread.start()
@@ -959,71 +990,131 @@ class BinanceFuturesStream:
                 self.ws.close()
             except Exception:
                 pass
+        try:
+            self.session.close()
+        except Exception:
+            pass
+
+    def record_spot_delta(self, symbol: str, price: float, delta_vol: float):
+        """Real spot price movement & volume fallback when futures aggTrade is quiet."""
+        sym = str(symbol or "").lower()
+        px = self._safe_float(price, 0.0)
+        dvol = self._safe_float(delta_vol, 0.0)
+        if sym not in self.data["cvd"] or px <= 0.0:
+            return
+        now = time.time()
+        with self.lock:
+            self.data["last_trade"][sym] = px
+            prev_price = self._last_spot_price.get(sym)
+            self._last_spot_price[sym] = px
+
+            if now - self._last_agg_trade_time.get(sym, 0.0) < 10.0:
+                return
+
+            if prev_price is not None and dvol > 0.0:
+                if px > prev_price:
+                    self.data["cvd"][sym] += dvol
+                elif px < prev_price:
+                    self.data["cvd"][sym] -= dvol
 
     def _fetch_oi_loop(self):
-        while self.running_metrics:
+        while self.running and self.running_metrics:
             try:
                 for symbol in self.symbols:
+                    if not self.running or not self.running_metrics:
+                        break
                     try:
-                        r = requests.get(f"https://fapi.binance.com/fapi/v1/openInterest?symbol={symbol.upper()}", timeout=5)
+                        r = self.session.get(
+                            "https://fapi.binance.com/fapi/v1/openInterest",
+                            params={"symbol": symbol.upper()},
+                            timeout=5,
+                        )
                         if r.status_code == 200:
-                            oi = float(r.json().get('openInterest', 0))
-                            with self.lock:
-                                self.data['open_interest'][symbol] = oi
-                                self.oi_history[symbol].append(oi)
-                    except Exception:
-                        pass
-                time.sleep(30)
+                            payload = r.json()
+                            raw_oi = payload.get("openInterest") if isinstance(payload, dict) else None
+                            if raw_oi is not None:
+                                oi = self._safe_float(raw_oi, 0.0)
+                                with self.lock:
+                                    self.data["open_interest"][symbol] = oi
+                                    self.oi_history[symbol].append(oi)
+                    except Exception as e:
+                        logger.debug(f"Futures OI poll skipped for {symbol}: {e}")
+                self._sleep_interruptible(30.0, check_metrics=True)
             except Exception as e:
                 logger.error(f"OI fetch error: {e}")
-                time.sleep(60)
+                self._sleep_interruptible(60.0, check_metrics=True)
 
     def _fetch_metrics_loop(self):
-        last_funding_fetch = 0
-        last_ob_fetch = 0
-        while self.running_metrics:
+        last_funding_fetch = 0.0
+        last_ob_fetch = 0.0
+        while self.running and self.running_metrics:
             try:
                 now = time.time()
+                do_funding = (now - last_funding_fetch) >= Config.FUNDING_POLL_SECONDS
+                do_ob = (now - last_ob_fetch) >= 30.0
+
                 for symbol in self.symbols:
+                    if not self.running or not self.running_metrics:
+                        break
                     sym_up = symbol.upper()
-                    if now - last_funding_fetch >= Config.FUNDING_POLL_SECONDS:
+                    if do_funding:
                         try:
-                            r = requests.get(f"https://fapi.binance.com/fapi/v1/premiumIndex?symbol={sym_up}", timeout=5)
+                            r = self.session.get(
+                                "https://fapi.binance.com/fapi/v1/premiumIndex",
+                                params={"symbol": sym_up},
+                                timeout=5,
+                            )
                             if r.status_code == 200:
-                                fr = float(r.json().get('lastFundingRate', 0.0))
+                                payload = r.json()
+                                fr = self._safe_float(
+                                    payload.get("lastFundingRate") if isinstance(payload, dict) else 0.0,
+                                    0.0,
+                                )
                                 with self.lock:
-                                    self.data['funding_rate'][symbol] = fr
-                        except Exception:
-                            pass
-                    if now - last_ob_fetch >= 30:
+                                    self.data["funding_rate"][symbol] = fr
+                        except Exception as e:
+                            logger.debug(f"Funding poll skipped for {symbol}: {e}")
+
+                    if do_ob:
                         try:
-                            r = requests.get(f"https://fapi.binance.com/fapi/v1/depth?symbol={sym_up}&limit=20", timeout=5)
+                            r = self.session.get(
+                                "https://fapi.binance.com/fapi/v1/depth",
+                                params={"symbol": sym_up, "limit": 20},
+                                timeout=5,
+                            )
                             if r.status_code == 200:
-                                ob = r.json()
-                                bids = sum(float(b[1]) for b in ob.get('bids', []))
-                                asks = sum(float(a[1]) for a in ob.get('asks', []))
+                                raw_ob = r.json()
+                                ob = raw_ob if isinstance(raw_ob, dict) else {}
+                                bids = sum(self._safe_float(b[1], 0.0) for b in ob.get("bids", []) if len(b) >= 2)
+                                asks = sum(self._safe_float(a[1], 0.0) for a in ob.get("asks", []) if len(a) >= 2)
                                 ratio = round(bids / max(asks, 1e-6), 2)
                                 with self.lock:
-                                    self.data['ob_imbalance'][symbol] = ratio
-                        except Exception:
-                            pass
-                if now - last_funding_fetch >= Config.FUNDING_POLL_SECONDS:
+                                    self.data["ob_imbalance"][symbol] = ratio
+                        except Exception as e:
+                            logger.debug(f"OB poll skipped for {symbol}: {e}")
+
+                if do_funding:
                     last_funding_fetch = now
-                if now - last_ob_fetch >= 30:
+                if do_ob:
                     last_ob_fetch = now
-                time.sleep(15)
+                self._sleep_interruptible(15.0, check_metrics=True)
             except Exception as e:
                 logger.error(f"Metrics fetch error: {e}")
-                time.sleep(30)
+                self._sleep_interruptible(30.0, check_metrics=True)
 
     def _cvd_persist_loop(self):
-        while self.running_metrics:
-            time.sleep(Config.CVD_PERSIST_SECONDS)
-            if self.mongo and self.mongo.db is not None:
+        while self.running and self.running_metrics:
+            self._sleep_interruptible(Config.CVD_PERSIST_SECONDS, check_metrics=True)
+            if not self.running or not self.running_metrics:
+                break
+            if self.mongo and getattr(self.mongo, "db", None) is not None:
                 with self.lock:
-                    snapshot = dict(self.data['cvd'])
+                    snapshot = dict(self.data["cvd"])
                 for sym, val in snapshot.items():
-                    self.mongo.save_cvd_state(sym, val)
+                    try:
+                        self.mongo.save_cvd_state(sym, self._safe_float(val, 0.0))
+                    except Exception as e:
+                        logger.error(f"CVD persist error for {sym}: {e}")
 
     def _ws_loop(self):
         while self.running:
@@ -1039,115 +1130,145 @@ class BinanceFuturesStream:
                     on_error=self._on_error,
                     on_close=self._on_close,
                     on_ping=self._on_ping,
-                    on_pong=self._on_pong
+                    on_pong=self._on_pong,
                 )
                 self.ws.run_forever(ping_interval=20, ping_timeout=10)
             except Exception as e:
                 logger.error(f"Futures WS Loop Error: {e}")
                 self.reconnect_count += 1
-                time.sleep(5)
+                self._sleep_interruptible(5.0)
 
     def _on_open(self, ws):
-        self.reconnect_count = 0
-        self.last_ping = time.time()
+        with self.lock:
+            self.reconnect_count = 0
+            self.last_ping = time.time()
         logger.info("✅ Futures Combined WS connected.")
 
     def _on_message(self, ws, message):
-        self.last_ping = time.time()
+        now = time.time()
+        with self.lock:
+            self.last_ping = now
         try:
             raw = json.loads(message)
-            data = raw.get("data", raw)
-            if not isinstance(data, dict) or 'e' not in data:
+            data = raw.get("data", raw) if isinstance(raw, dict) else {}
+            if not isinstance(data, dict) or "e" not in data:
                 return
-            e = data['e']
-            if e == 'forceOrder':
-                order = data.get('o', {})
-                symbol = order.get('s')
+            e = data["e"]
+            if e == "forceOrder":
+                order = data.get("o", {})
+                symbol = order.get("s")
                 if symbol:
                     with self.lock:
-                        self.data['liquidations'].append({
-                            'symbol': symbol, 'side': order.get('S'),
-                            'price': float(order.get('p', 0)), 'qty': float(order.get('q', 0)),
-                            'time': time.time()
+                        self.data["liquidations"].append({
+                            "symbol": symbol,
+                            "side": order.get("S"),
+                            "price": self._safe_float(order.get("p"), 0.0),
+                            "qty": self._safe_float(order.get("q"), 0.0),
+                            "time": now,
                         })
-            elif e == 'aggTrade':
-                symbol = data.get('s')
+            elif e == "aggTrade":
+                symbol = data.get("s")
                 if symbol:
-                    price = float(data.get('p', 0))
-                    qty = float(data.get('q', 0))
-                    is_buyer_maker = data.get('m', False)
+                    price = self._safe_float(data.get("p"), 0.0)
+                    qty = self._safe_float(data.get("q"), 0.0)
+                    is_buyer_maker = bool(data.get("m", False))
+                    sym_l = str(symbol).lower()
+                    delta = -qty if is_buyer_maker else qty
                     with self.lock:
-                        delta = -qty if is_buyer_maker else qty
-                        self.data['cvd'][symbol.lower()] = self.data['cvd'].get(symbol.lower(), 0.0) + delta
-                        self.data['last_trade'][symbol.lower()] = price
-        except Exception:
-            pass
+                        self.data["cvd"][sym_l] = self._safe_float(self.data["cvd"].get(sym_l), 0.0) + delta
+                        if price > 0.0:
+                            self.data["last_trade"][sym_l] = price
+                        self._last_agg_trade_time[sym_l] = now
+        except Exception as e:
+            logger.debug(f"Futures WS message parse error: {e}")
 
     def _on_ping(self, ws, data):
-        self.last_ping = time.time()
+        with self.lock:
+            self.last_ping = time.time()
 
     def _on_pong(self, ws, data):
-        self.last_ping = time.time()
+        with self.lock:
+            self.last_ping = time.time()
 
     def _on_error(self, ws, error):
         logger.error(f"Futures WS error: {error}")
 
     def _on_close(self, ws, close_status_code, close_msg):
-        self.reconnect_count += 1
+        with self.lock:
+            self.reconnect_count += 1
         logger.warning("Futures WS closed. Auto-reconnecting...")
 
     def _health_check(self):
         while self.running:
-            time.sleep(30)
-            if time.time() - self.last_ping > Config.WS_HEALTH_CHECK_TIMEOUT:
+            self._sleep_interruptible(30.0)
+            if not self.running:
+                break
+            with self.lock:
+                age = time.time() - self.last_ping
+                timeout = Config.WS_HEALTH_CHECK_TIMEOUT
+            if age > timeout:
                 if self.ws:
                     try:
                         self.ws.close()
                     except Exception:
                         pass
-                self.reconnect_count += 1
+                with self.lock:
+                    self.reconnect_count += 1
 
     def get_open_interest(self, symbol):
         with self.lock:
-            return self.data['open_interest'].get(symbol.lower(), 0)
+            return self._safe_float(self.data["open_interest"].get(str(symbol).lower()), 0.0)
 
     def get_oi_trend(self, symbol):
         with self.lock:
-            hist = list(self.oi_history.get(symbol.lower(), []))
-            return hist[-1] - hist[0] if len(hist) >= 2 else 0.0
+            hist = list(self.oi_history.get(str(symbol).lower(), []))
+            return self._safe_float(hist[-1] - hist[0], 0.0) if len(hist) >= 2 else 0.0
 
     def get_funding_rate(self, symbol):
         with self.lock:
-            return self.data['funding_rate'].get(symbol.lower(), 0.0)
+            return self._safe_float(self.data["funding_rate"].get(str(symbol).lower()), 0.0)
 
     def get_ob_imbalance(self, symbol):
         with self.lock:
-            return self.data['ob_imbalance'].get(symbol.lower(), 1.0)
+            return self._safe_float(self.data["ob_imbalance"].get(str(symbol).lower()), 1.0)
 
     def get_cvd(self, symbol):
         with self.lock:
-            return self.data['cvd'].get(symbol.lower(), 0.0)
+            return self._safe_float(self.data["cvd"].get(str(symbol).lower()), 0.0)
 
     def get_liquidations(self, symbol, lookback_seconds=120):
         with self.lock:
             now = time.time()
-            return [e for e in self.data['liquidations']
-                    if e['symbol'].upper() == symbol.upper() and (now - e['time']) <= lookback_seconds]
+            return [
+                e for e in self.data["liquidations"]
+                if str(e.get("symbol", "")).upper() == str(symbol).upper()
+                and (now - self._safe_float(e.get("time"), 0.0)) <= lookback_seconds
+            ]
 
 
 class BinancePublicStream:
-    def __init__(self, on_price_update):
+    def __init__(self, on_price_update, futures_stream: Optional[BinanceFuturesStream] = None):
         self.on_price_update = on_price_update
+        self.futures_stream = futures_stream
         self.running = False
         self.reconnect_count = 0
         self.last_ping = time.time()
         self.last_tick_time = time.time()
         self.tick_counter = 0
         self.ws = None
+        self.session = requests.Session()
+        self.session.headers.update({"User-Agent": "AlphaBot-Engine/11.0-PRO"})
         self.lock = threading.Lock()
         self.rest_fallback = False
-        self.last_rest_fetch = 0
+        self.last_rest_fetch = 0.0
         self._last_kline_state = {}
+
+    def _sleep_interruptible(self, total_seconds: float):
+        deadline = time.monotonic() + max(0.0, float(total_seconds))
+        while time.monotonic() < deadline:
+            if not self.running:
+                return
+            time.sleep(min(0.5, deadline - time.monotonic()))
 
     def start(self):
         self.running = True
@@ -1155,22 +1276,38 @@ class BinancePublicStream:
         threading.Thread(target=self._health_check, daemon=True).start()
         threading.Thread(target=self._rest_fallback_loop, daemon=True).start()
 
+    def stop(self):
+        self.running = False
+        if self.ws:
+            try:
+                self.ws.close()
+            except Exception:
+                pass
+        try:
+            self.session.close()
+        except Exception:
+            pass
+
     def _ws_loop(self):
         while self.running:
             try:
-                streams = [f"{a.lower()}@kline_1m" for a in Config.ASSETS]
+                streams = [f"{str(a).lower()}@kline_1m" for a in Config.ASSETS]
                 ws_url = f"wss://stream.binance.com:9443/stream?streams={'/'.join(streams)}"
                 self.ws = websocket.WebSocketApp(
                     ws_url,
-                    on_open=self._on_open, on_message=self._on_msg,
-                    on_error=self._on_error, on_close=self._on_close,
-                    on_ping=self._on_ping, on_pong=self._on_pong
+                    on_open=self._on_open,
+                    on_message=self._on_msg,
+                    on_error=self._on_error,
+                    on_close=self._on_close,
+                    on_ping=self._on_ping,
+                    on_pong=self._on_pong,
                 )
                 self.ws.run_forever(ping_interval=15, ping_timeout=10)
             except Exception as e:
                 logger.error(f"Public WS loop exception: {e}")
-                self.reconnect_count += 1
-                time.sleep(5)
+                with self.lock:
+                    self.reconnect_count += 1
+                self._sleep_interruptible(5.0)
 
     def _on_open(self, ws):
         with self.lock:
@@ -1180,24 +1317,26 @@ class BinancePublicStream:
         logger.info("✅ Public Spot WS connected.")
 
     def _on_msg(self, ws, msg):
-        with self.lock:
-            self.last_ping = time.time()
-            self.last_tick_time = time.time()
-            self.tick_counter += 1
+        now = time.time()
         try:
-                payload = json.loads(msg) if isinstance(msg, str) else msg
-                k = (payload or {}).get("data", {}).get("k") or {}
-                symbol = k.get("s")
-                if symbol in Config.ASSETS:
-                    close_price = float(k.get("c") or 0.0)
-                    cum_vol = float(k.get("v") or 0.0)
-                    kline_start = int(k.get("t") or 0) // 1000
+            payload = json.loads(msg) if isinstance(msg, str) else msg
+            k = (payload or {}).get("data", {}).get("k") or {}
+            symbol = k.get("s")
+            if symbol in Config.ASSETS:
+                close_price = BinanceFuturesStream._safe_float(k.get("c"), 0.0)
+                cum_vol = BinanceFuturesStream._safe_float(k.get("v"), 0.0)
+                kline_start = int(k.get("t") or 0) // 1000
+                with self.lock:
+                    self.last_ping = now
+                    self.last_tick_time = now
+                    self.tick_counter += 1
                     prev_start, prev_vol = self._last_kline_state.get(symbol, (kline_start, 0.0))
-                    prev_vol = float(prev_vol or 0.0)
+                    prev_vol = BinanceFuturesStream._safe_float(prev_vol, 0.0)
                     delta_vol = cum_vol if kline_start != prev_start else max(0.0, cum_vol - prev_vol)
                     self._last_kline_state[symbol] = (kline_start, cum_vol)
-                    self.on_price_update(symbol, close_price, delta_vol)
-
+                if self.futures_stream is not None:
+                    self.futures_stream.record_spot_delta(symbol, close_price, delta_vol)
+                self.on_price_update(symbol, close_price, delta_vol)
         except Exception as e:
             logger.error(f"Public WS msg parse error: {e}")
 
@@ -1213,15 +1352,20 @@ class BinancePublicStream:
         logger.error(f"Public WS error: {error}")
 
     def _on_close(self, ws, close_status_code, close_msg):
-        self.reconnect_count += 1
+        with self.lock:
+            self.reconnect_count += 1
 
     def _health_check(self):
         while self.running:
-            time.sleep(30)
+            self._sleep_interruptible(30.0)
+            if not self.running:
+                break
             with self.lock:
                 age = time.time() - self.last_ping
-            if age > 60 and not self.rest_fallback:
-                self.rest_fallback = True
+                fallback_active = self.rest_fallback
+            if age > 60 and not fallback_active:
+                with self.lock:
+                    self.rest_fallback = True
                 if self.ws:
                     try:
                         self.ws.close()
@@ -1230,7 +1374,9 @@ class BinancePublicStream:
 
     def _rest_fallback_loop(self):
         while self.running:
-            time.sleep(Config.REST_FALLBACK_INTERVAL)
+            self._sleep_interruptible(Config.REST_FALLBACK_INTERVAL)
+            if not self.running:
+                break
             with self.lock:
                 if not self.rest_fallback:
                     continue
@@ -1240,12 +1386,25 @@ class BinancePublicStream:
                 self.last_rest_fetch = now
             try:
                 for symbol in Config.ASSETS:
-                    resp = requests.get(f"https://api.binance.com/api/v3/ticker/price?symbol={symbol}", timeout=5)
+                    if not self.running:
+                        break
+                    resp = self.session.get(
+                        "https://api.binance.com/api/v3/ticker/price",
+                        params={"symbol": symbol},
+                        timeout=5,
+                    )
                     if resp.status_code == 200:
-                        self.on_price_update(symbol, float(resp.json()["price"]), 0.0)
+                        data = resp.json()
+                        price = BinanceFuturesStream._safe_float(
+                            data.get("price") if isinstance(data, dict) else 0.0,
+                            0.0,
+                        )
+                        if price > 0.0:
+                            if self.futures_stream is not None:
+                                self.futures_stream.record_spot_delta(symbol, price, 0.0)
+                            self.on_price_update(symbol, price, 0.0)
             except Exception as e:
                 logger.error(f"REST fallback error: {e}")
-
 
 # =====================================================================
 # CANDLE TOPOLOGY ENGINE
