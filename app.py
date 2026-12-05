@@ -4254,16 +4254,18 @@ class AIOrchestrator:
                                       f"Asset cooldown ({int(Config.FAST_ASSET_COOLDOWN_SECONDS / 60)}m)",
                                       "Cooldown", strength)
                 return
-            corr_ok, corr_reason = self._correlation_shield_ok(asset, direction)
-            if not corr_ok:
-                self._log_fast_reject(asset, price, direction, corr_reason, "CorrelationShield", strength)
-                return
-             heat_ok, heat_pct = self.sizing_engine.portfolio_heat_ok(self.active_trades, new_direction=direction)
-            if not heat_ok:
-                self._log_fast_reject(asset, price, direction,
-                                      f"Portfolio heat {heat_pct}% > cap {Config.MAX_PORTFOLIO_HEAT_PCT}%",
-                                      "PortfolioHeat", strength)
-                return
+        corr_ok, corr_reason = self._correlation_shield_ok(asset, direction)
+        if not corr_ok:
+            self._log_fast_reject(asset, price, direction, corr_reason, "CorrelationShield", strength)
+            return
+        heat_ok, heat_pct = self.sizing_engine.portfolio_heat_ok(self.active_trades, new_direction=direction)
+        if not heat_ok:
+            self._log_fast_reject(
+                asset, price, direction,
+                f"Portfolio heat {heat_pct}% > cap ({Config.MAX_PORTFOLIO_HEAT_PCT}%)",
+                "PortfolioHeat", strength
+            )
+            return
 
             sizing = self.sizing_engine.calculate(
             entry=price,
