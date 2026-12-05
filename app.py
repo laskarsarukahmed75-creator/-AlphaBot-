@@ -1788,37 +1788,499 @@ class NeutralCandleEngine:
 # POSITION SIZING ENGINE
 # =====================================================================
 class PositionSizingEngine:
+    """Survival-first position sizer (AlphaBot v11 PRO).
+
+    Core formula:
+        max_loss_usd   = effective_allotment * MAX_RISK_PER_TRADE_PCT%       (budget se chhota ho sakta hai)
+        risk_per_unit  = |entry - SL| + entry * SLIPPAGE_PCT                  (slippage/fee cost bhi gino)
+        risk_qty       = max_loss_usd / risk_per_unit
+        cap_qty        = effective_allotment * min(MAX_LEVERAGE, SURVIVAL_MAX_LEVERAGE) / entry
+        final_qty      = floor_to_step(min(risk_qty, cap_qty))
+
+    Survival layers (upar se neeche):
+        1. Quality slab      - kamzor setup = chhota size
+        2. Counter-trend     - HTF ke khilaf = chhota size
+        3. High volatility   - ATR% ya ATR/normal-ATR ratio ucha = chhota size
+        4. Defense mode      - loss streak ya peak-se-drawdown = chhota size (hysteresis ke saath)
+        5. Loss budget       - daily/weekly limit mein jitna bacha hai (open trades ka risk ghatakar) usse zyada
+                               loss wala size kabhi nahi
+        6. Portfolio heat    - open risk (TP1 ke baad 0) + naya trade <= cap, same-direction cap
+    """
+
+    # 1. PER-SYMBOL INR ALLOTMENT & BASE SETTINGS
+    INR_ALLOTMENT = {
+        "BTC": 500000.0,   # ₹5,00,000
+        "ETH": 50000.0,    # ₹50,000
+        "SOL": 50000.0,    # ₹50,000
+    }
+    USD_INR_RATE = float(os.getenv("USD_INR_RATE", "85.0"))
+    ALLOTMENT_MODE = os.getenv("ALLOTMENT_MODE", "survival").lower()  # "survival" | "full"
+    RISK_PRESET = os.getenv("RISK_PRESET", "balanced").lower()        # conservative | balanced | aggressive
+
+    # 2. SURVIVAL & RISK PARAMETERS
+    MAX_RISK_PER_TRADE_PCT = 1.5     # Max loss per trade, effective allotment ka %
+    MIN_COMBINED_MULTIPLIER = 0.25   # Floor taaki stacked penalties har trade ko na maar dein
+
+    QUALITY_SLABS = (
+        (85.0, 1.00),   # Extreme   -> 100%
+        (70.0, 0.85),   # Strong    -> 85%
+        (55.0, 0.65),   # Valid     -> 65%
+        (0.0,  0.35),   # Weak      -> 35%
+    )
+
+    COUNTER_TREND_PENALTY = 0.55
+    HIGH_VOL_ATR_PCT = 3.0           # 1h ATR% (absolute) - extreme volatility
+    HIGH_VOL_RATIO = 1.8             # 15m ATR / pichhle ~3 din ka normal ATR (relative volatility)
+    HIGH_VOL_PENALTY = 0.65
+
+    DEFENSE_LOSS_STREAK = 2
+    DEFENSE_DRAWDOWN_PCT = 3.0       # closed-trade equity curve ke PEAK se girawat
+    DEFENSE_EXIT_DRAWDOWN_PCT = 1.5  # drawdown isse neeche aaye tabhi defense (drawdown wala) hatega
+    DEFENSE_MULT = 0.45
+    DEEP_DRAWDOWN_MULT = 0.25        # drawdown >= 2x trigger: aur bhi chhota size
+
+    PORTFOLIO_HEAT_CAP_PCT = 5.0     # open risk + naya trade, total capital ka %
+    SAME_DIRECTION_CAP = 2           # TP1 se pehle ke same-direction trades ki limit
+
+    SURVIVAL_MAX_LEVERAGE = float(os.getenv("SURVIVAL_MAX_LEVERAGE", "5"))
+    HARD_RISK_CEILING_PCT = 3.0      # "full" mode mein bhi allotment ka itne % se zyada loss nahi
+    LOSS_BUDGET_USE = 0.80           # bache hue daily/weekly budget ka sirf 80% ek trade par
+    LOSS_BUDGET_MIN_FRACTION = 0.30  # budget se size 30% se neeche girna pade to trade skip
+
+    MIN_NOTIONAL_MAP = {
+        "BTCUSDT": 50.0,
+        "ETHUSDT": 20.0,
+        "SOLUSDT": 20.0,
+        "DEFAULT": 10.0,
+    }
+    QTY_STEP = {
+        "BTCUSDT": 0.001,
+        "ETHUSDT": 0.001,
+        "SOLUSDT": 0.01,
+        "DEFAULT": 0.001,
+    }
+
+    PRESETS = {
+        "conservative": {
+            "MAX_RISK_PER_TRADE_PCT": 1.0,
+            "DEFENSE_MULT": 0.30,
+            "PORTFOLIO_HEAT_CAP_PCT": 3.0,
+            "SAME_DIRECTION_CAP": 1,
+        },
+        "balanced": {
+            "MAX_RISK_PER_TRADE_PCT": 1.5,
+            "DEFENSE_MULT": 0.45,
+            "PORTFOLIO_HEAT_CAP_PCT": 5.0,
+            "SAME_DIRECTION_CAP": 2,
+        },
+        "aggressive": {
+            "MAX_RISK_PER_TRADE_PCT": 2.0,
+            "DEFENSE_MULT": 0.60,
+            "PORTFOLIO_HEAT_CAP_PCT": 8.0,
+            "SAME_DIRECTION_CAP": 3,
+        },
+    }
+
     def __init__(self, memory_engine):
         self.memory = memory_engine
+        self.last_heat_reason = ""
+        self._in_dd_defense = False
+        self._eq_cache = (0.0, None)
+        self._cache_lock = threading.Lock()
+        self.INR_ALLOTMENT = dict(self.INR_ALLOTMENT)
+        for sym in list(self.INR_ALLOTMENT):
+            raw = os.getenv(f"INR_ALLOT_{sym}")
+            if raw:
+                try:
+                    self.INR_ALLOTMENT[sym] = float(raw)
+                except ValueError:
+                    logger.warning(f"INR_ALLOT_{sym} galat hai ({raw!r}); default use ho raha hai")
+        self.preset = "balanced"
+        self.apply_preset(self.RISK_PRESET)
 
-    def calculate(self, entry: float, sl: float, account_balance: float = None) -> dict:
-        balance = account_balance or Config.ACCOUNT_BALANCE_USD
-        risk_amount = balance * (Config.RISK_PER_TRADE_PCT / 100.0)
-        risk_per_unit = abs(entry - sl)
-        if risk_per_unit <= 0:
-            return {"quantity": 0.0, "risk_usd": 0.0, "notional": 0.0, "error": "Invalid SL"}
-        qty = risk_amount / risk_per_unit
-        notional = qty * entry
-        max_notional = balance * Config.MAX_LEVERAGE
-        if notional > max_notional:
-            qty = max_notional / entry
-            notional = max_notional
-        return {
-            "quantity": round(qty, 6),
-            "risk_usd": round(risk_amount, 2),
-            "notional": round(notional, 2),
-            "leverage_used": round(notional / balance, 2)
+    # -----------------------------------------------------------------
+    # CAPITAL / PRESET HELPERS
+    # -----------------------------------------------------------------
+    def apply_preset(self, name: str):
+        key = (name or "balanced").lower()
+        if key not in self.PRESETS:
+            logger.warning(f"Unknown RISK_PRESET {name!r}; 'balanced' use ho raha hai")
+            key = "balanced"
+        for attr, val in self.PRESETS[key].items():
+            setattr(self, attr, val)
+        self.preset = key
+
+    @staticmethod
+    def _clean_symbol(symbol: str) -> str:
+        return (symbol or "").upper().replace("USDT", "").replace("PERP", "").replace("/", "")
+
+    def total_capital_usd(self) -> float:
+        """Saari allotments ka jod (USD). Heat, drawdown aur daily/weekly limit isi par naape jaate hain."""
+        total = 0.0
+        for a in Config.ASSETS:
+            total += self.INR_ALLOTMENT.get(self._clean_symbol(a), 0.0) / max(self.USD_INR_RATE, 1e-9)
+        return total if total > 0 else float(Config.ACCOUNT_BALANCE_USD or 1.0)
+
+    def sync_config_balance(self):
+        """Config.ACCOUNT_BALANCE_USD ko asli capital se milao (circuit-breaker bhi isi par chalte hain).
+        Agar user ne ACCOUNT_BALANCE_USD env khud set kiya hai to use nahi chhedte."""
+        if os.getenv("ACCOUNT_BALANCE_USD") is None:
+            Config.ACCOUNT_BALANCE_USD = round(self.total_capital_usd(), 2)
+            logger.info(f"💰 Capital synced: ${Config.ACCOUNT_BALANCE_USD:,.2f} "
+                        f"(~₹{Config.ACCOUNT_BALANCE_USD * self.USD_INR_RATE:,.0f}) | preset={self.preset}")
+
+    def invalidate_cache(self):
+        with self._cache_lock:
+            self._eq_cache = (0.0, None)
+
+    # -----------------------------------------------------------------
+    # MULTIPLIER HELPERS
+    # -----------------------------------------------------------------
+    def _get_asset_allotment_usd(self, symbol: str = None, account_balance: float = None) -> float:
+        clean = self._clean_symbol(symbol) if symbol else ""
+        if clean in self.INR_ALLOTMENT:
+            return self.INR_ALLOTMENT[clean] / max(self.USD_INR_RATE, 1e-9)
+        # Unknown symbol: poora account nahi, sirf barabar hissa (survival)
+        base = account_balance or self.total_capital_usd()
+        return base / max(len(Config.ASSETS), 1)
+
+    def _quality_multiplier(self, quality_score: float = None) -> float:
+        if quality_score is None:
+            return 1.0
+        score = float(quality_score)
+        if 0.0 <= score <= 1.0:
+            score *= 100.0
+        score = max(0.0, min(100.0, score))
+        for threshold, mult in self.QUALITY_SLABS:
+            if score >= threshold:
+                return mult
+        return self.QUALITY_SLABS[-1][1]
+
+    @staticmethod
+    def _is_counter_trend(direction: str, htf_trend: str) -> bool:
+        if not direction or not htf_trend:
+            return False
+        d, h = direction.upper(), str(htf_trend).upper()
+        if d in ("BUY", "LONG") and ("BEAR" in h or "DOWN" in h or "SELL" in h or "-3" in h):
+            return True
+        if d in ("SELL", "SHORT") and ("BULL" in h or "UP" in h or "BUY" in h or "+3" in h):
+            return True
+        return False
+
+    def _is_high_volatility(self, atr: float, entry: float, vol_ratio: float = None) -> bool:
+        if atr and entry and entry > 0 and (atr / entry) * 100.0 >= self.HIGH_VOL_ATR_PCT:
+            return True
+        return bool(vol_ratio) and vol_ratio >= self.HIGH_VOL_RATIO
+
+    @staticmethod
+    def vol_ratio_from_candles(candles: List[dict], period: int = 14, base_bars: int = 288) -> float:
+        """Abhi ka ATR / pichhle ~3 din (288 x 15m) ka average TR. 1.0 = normal."""
+        seg = candles[-(base_bars + 1):]
+        if len(seg) < period + 30:
+            return 1.0
+        tr = [max(seg[i]["high"] - seg[i]["low"], abs(seg[i]["high"] - seg[i - 1]["close"]),
+                  abs(seg[i]["low"] - seg[i - 1]["close"])) for i in range(1, len(seg))]
+        cur = sum(tr[-period:]) / period
+        base = sum(tr) / len(tr)
+        return (cur / base) if base > 0 else 1.0
+
+    def _equity_stats(self, capital: float) -> dict:
+        """Closed trades ke PnL se equity curve: peak aur abhi ka drawdown (30 sec cache)."""
+        now = time.time()
+        with self._cache_lock:
+            ts, cached = self._eq_cache
+        if cached is not None and now - ts < 30:
+            return cached
+        stats = {"peak": capital, "current": capital, "drawdown_pct": 0.0, "trades": 0}
+        try:
+            db = getattr(self.memory, "sqlite", None)
+            series = db.get_closed_pnl_series(500) if (db is not None and hasattr(db, "get_closed_pnl_series")) else []
+            eq = peak = capital
+            for p in series:
+                eq += float(p or 0.0)
+                peak = max(peak, eq)
+            dd = ((peak - eq) / peak * 100.0) if peak > 0 else 0.0
+            stats = {"peak": peak, "current": eq, "drawdown_pct": max(0.0, dd), "trades": len(series)}
+        except Exception as e:
+            logger.error(f"Equity stats error: {e}")
+        with self._cache_lock:
+            self._eq_cache = (now, stats)
+        return stats
+
+    def _get_defense_state(self, account_balance: float = None) -> Tuple[float, str]:
+        mult, reasons = 1.0, []
+        try:
+            mem = self.memory.get_or_create_state() or {}
+            consec = int(mem.get("consecutive_losses", 0) or 0)
+            capital = account_balance or self.total_capital_usd()
+            dd = self._equity_stats(capital)["drawdown_pct"]
+
+            if dd >= self.DEFENSE_DRAWDOWN_PCT:
+                self._in_dd_defense = True
+            elif dd < self.DEFENSE_EXIT_DRAWDOWN_PCT:
+                self._in_dd_defense = False   # hysteresis: poori tarah recover hone par hi hatao
+
+            if consec >= self.DEFENSE_LOSS_STREAK:
+                mult = min(mult, self.DEFENSE_MULT)
+                reasons.append(f"LossStreak({consec})")
+            if self._in_dd_defense:
+                m = self.DEEP_DRAWDOWN_MULT if dd >= 2 * self.DEFENSE_DRAWDOWN_PCT else self.DEFENSE_MULT
+                mult = min(mult, m)
+                reasons.append(f"Drawdown({dd:.1f}%)")
+        except Exception as e:
+            logger.error(f"Defense mode check error: {e}")
+        return mult, "+".join(reasons)
+
+    def _loss_budget_left(self, capital: float, open_risk_usd: float = 0.0) -> Tuple[Optional[float], str]:
+        """Daily/weekly loss limit mein bacha hua budget (USD), open trades ka risk ghatakar."""
+        try:
+            mem = self.memory.get_or_create_state() or {}
+            current = capital + float(mem.get("total_pnl", 0.0) or 0.0)
+            left, tag = None, ""
+            d0 = float(mem.get("daily_start_balance", 0.0) or 0.0)
+            if d0 > 0:
+                left = d0 * Config.DAILY_LOSS_LIMIT_PCT / 100.0 - max(0.0, d0 - current)
+                tag = "Daily"
+            w0 = float(mem.get("weekly_start_balance", 0.0) or 0.0)
+            if w0 > 0:
+                w_left = w0 * Config.WEEKLY_LOSS_LIMIT_PCT / 100.0 - max(0.0, w0 - current)
+                if left is None or w_left < left:
+                    left, tag = w_left, "Weekly"
+            if left is None:
+                return None, ""
+            return left - max(0.0, open_risk_usd), tag
+        except Exception as e:
+            logger.error(f"Loss budget error: {e}")
+            return None, ""
+
+    def _get_min_notional(self, symbol: str = None) -> float:
+        if symbol:
+            return self.MIN_NOTIONAL_MAP.get(symbol.upper().replace("/", ""), self.MIN_NOTIONAL_MAP["DEFAULT"])
+        return self.MIN_NOTIONAL_MAP["DEFAULT"]
+
+    def _get_step(self, symbol: str = None) -> float:
+        if symbol:
+            return self.QTY_STEP.get(symbol.upper().replace("/", ""), self.QTY_STEP["DEFAULT"])
+        return self.QTY_STEP["DEFAULT"]
+
+    # -----------------------------------------------------------------
+    # CORE SIZING CALCULATION
+    # -----------------------------------------------------------------
+    def calculate(
+        self,
+        entry: float,
+        sl: float,
+        account_balance: float = None,
+        symbol: str = None,
+        quality_score: float = None,
+        direction: str = None,
+        htf_trend: str = None,
+        atr: float = None,
+        vol_ratio: float = None,
+        open_risk_usd: float = 0.0,
+        counter_trend: Optional[bool] = None,
+    ) -> dict:
+        entry = float(entry or 0.0)
+        raw_risk = abs(entry - float(sl or 0.0))
+        if entry <= 0 or raw_risk <= 0:
+            return self._skip_result("InvalidSL", risk_per_unit=raw_risk, entry=entry)
+
+        # Cost-aware: SL hit hone par slippage/fee bhi lagti hai, size usi hisaab se
+        cost_per_unit = entry * Config.SLIPPAGE_PCT
+        risk_per_unit = raw_risk + cost_per_unit
+
+        capital = account_balance or self.total_capital_usd()
+        base_allotment = self._get_asset_allotment_usd(symbol=symbol, account_balance=capital)
+
+        q_mult = self._quality_multiplier(quality_score)
+        is_ct = counter_trend if counter_trend is not None else self._is_counter_trend(direction, htf_trend)
+        ct_penalty = self.COUNTER_TREND_PENALTY if is_ct else 1.0
+        hv_penalty = self.HIGH_VOL_PENALTY if self._is_high_volatility(atr, entry, vol_ratio) else 1.0
+        defense_mult, defense_reason = self._get_defense_state(account_balance=capital)
+
+        raw_combined_mult = q_mult * ct_penalty * hv_penalty * defense_mult
+        combined_mult = max(self.MIN_COMBINED_MULTIPLIER, raw_combined_mult)
+        effective_allotment = base_allotment * combined_mult
+
+        full_max_loss = effective_allotment * (self.MAX_RISK_PER_TRADE_PCT / 100.0)
+        max_loss_usd = full_max_loss
+
+        # Daily / weekly loss budget: ek trade poora stop hit ho to bhi limit na tute
+        budget_note = ""
+        budget_left, budget_tag = self._loss_budget_left(capital, open_risk_usd)
+        extras_common = {
+            "base_allotted_usd": round(base_allotment, 2),
+            "effective_allotted_usd": round(effective_allotment, 2),
+            "combined_multiplier": round(combined_mult, 3),
+            "quality_multiplier": q_mult,
+            "counter_trend_penalty": ct_penalty,
+            "high_vol_penalty": hv_penalty,
+            "defense_mult": defense_mult,
+            "defense_reason": defense_reason,
         }
+        if budget_left is not None:
+            allowed = budget_left * self.LOSS_BUDGET_USE
+            if allowed <= 0:
+                return self._skip_result(f"{budget_tag}LossBudgetExhausted", risk_per_unit=risk_per_unit,
+                                         entry=entry, extras=extras_common)
+            if allowed < full_max_loss:
+                if allowed < self.LOSS_BUDGET_MIN_FRACTION * full_max_loss:
+                    return self._skip_result(f"{budget_tag}LossBudgetTooLow({allowed:.2f}USD)",
+                                             risk_per_unit=risk_per_unit, entry=entry, extras=extras_common)
+                max_loss_usd = allowed
+                budget_note = f"{budget_tag}Budget"
 
-    def portfolio_heat_ok(self, active_trades: dict) -> Tuple[bool, float]:
-        total_risk = 0.0
-        balance = Config.ACCOUNT_BALANCE_USD
-        for t in active_trades.values():
-            r = float(t.get('risk_usd', 0) or 0)
-            total_risk += r
-        heat_pct = (total_risk / balance * 100.0) if balance > 0 else 0.0
-        return heat_pct < Config.MAX_PORTFOLIO_HEAT_PCT, round(heat_pct, 2)
+        risk_based_qty = max_loss_usd / risk_per_unit
+        lev_cap = min(float(getattr(Config, "MAX_LEVERAGE", 5.0)), self.SURVIVAL_MAX_LEVERAGE)
+        budget_cap_qty = (effective_allotment * lev_cap) / entry
+        hard_cap_qty = (base_allotment * self.HARD_RISK_CEILING_PCT / 100.0) / risk_per_unit
 
+        if self.ALLOTMENT_MODE == "full":
+            qty = min(budget_cap_qty, hard_cap_qty)
+        else:
+            qty = min(risk_based_qty, budget_cap_qty)
+
+        step = self._get_step(symbol)
+        qty = math.floor(qty / step + 1e-9) * step   # hamesha neeche round: risk kabhi badhe nahi
+        qty = round(qty, 8)
+
+        notional = qty * entry
+        min_notional = self._get_min_notional(symbol)
+        if qty <= 0 or notional < min_notional:
+            res = dict(extras_common)
+            res.update({
+                "max_loss_usd": round(max_loss_usd, 2),
+                "risk_based_qty": round(risk_based_qty, 6),
+                "budget_cap_qty": round(budget_cap_qty, 6),
+            })
+            return self._skip_result(f"BelowMinNotional({notional:.2f}<{min_notional})",
+                                     risk_per_unit=risk_per_unit, entry=entry, extras=res)
+
+        final_risk_usd = qty * risk_per_unit
+        parts = []
+        if q_mult < 1.0:
+            parts.append(f"Q×{q_mult}")
+        if ct_penalty < 1.0:
+            parts.append(f"CT×{ct_penalty}")
+        if hv_penalty < 1.0:
+            parts.append(f"HV×{hv_penalty}")
+        if defense_mult < 1.0:
+            parts.append(f"DEF×{defense_mult}({defense_reason})")
+        if budget_note:
+            parts.append(budget_note)
+        if budget_cap_qty < risk_based_qty:
+            parts.append(f"Lev≤{lev_cap:g}x")
+
+        result = dict(extras_common)
+        result.update({
+            "quantity": qty,
+            "risk_usd": round(final_risk_usd, 2),
+            "risk_inr": round(final_risk_usd * self.USD_INR_RATE, 2),
+            "notional": round(notional, 2),
+            "notional_inr": round(notional * self.USD_INR_RATE, 2),
+            "max_loss_usd": round(max_loss_usd, 2),
+            "cost_usd": round(qty * cost_per_unit, 2),
+            "risk_pct_of_allotment": round(final_risk_usd / base_allotment * 100.0, 3) if base_allotment > 0 else 0.0,
+            "risk_pct_of_capital": round(final_risk_usd / capital * 100.0, 3) if capital > 0 else 0.0,
+            "risk_based_qty": round(risk_based_qty, 6),
+            "budget_cap_qty": round(budget_cap_qty, 6),
+            "lev_cap": lev_cap,
+            "leverage_used": round(notional / base_allotment, 2) if base_allotment > 0 else 0.0,
+            "size_note": " · ".join(parts),
+            "skipped": False,
+            "skip_reason": "",
+        })
+        return result
+
+    @staticmethod
+    def _skip_result(reason: str, risk_per_unit: float = 0.0, entry: float = 0.0, extras: dict = None) -> dict:
+        base = {
+            "quantity": 0.0, "risk_usd": 0.0, "risk_inr": 0.0, "notional": 0.0,
+            "max_loss_usd": 0.0, "size_note": "", "skipped": True,
+            "skip_reason": reason, "error": reason,
+        }
+        if extras:
+            base.update(extras)
+        return base
+
+    # -----------------------------------------------------------------
+    # PORTFOLIO HEAT & DIRECTIONAL CONCENTRATION
+    # -----------------------------------------------------------------
+    @staticmethod
+    def open_risk(trades) -> float:
+        """Abhi khula asli risk. TP1 ke baad SL entry par hota hai, isliye us trade ka risk 0 maana jata hai."""
+        total = 0.0
+        for t in trades:
+            if t.get("tp1_hit", False):
+                continue
+            total += float(t.get("risk_usd", 0) or 0)
+        return total
+
+    def check_portfolio(self, active_trades, new_direction: str = None,
+                        new_risk_usd: float = 0.0) -> Tuple[bool, float, str]:
+        trades = list(active_trades.values()) if isinstance(active_trades, dict) else list(active_trades or [])
+        capital = self.total_capital_usd()
+        open_risk = self.open_risk(trades)
+        heat_pct = (open_risk / capital * 100.0) if capital > 0 else 0.0
+        heat_after = ((open_risk + max(0.0, new_risk_usd)) / capital * 100.0) if capital > 0 else 0.0
+
+        same_dir_count = 0
+        if new_direction:
+            nd = new_direction.upper()
+            same_dir_count = sum(1 for t in trades
+                                 if str(t.get("direction", "")).upper() == nd and not t.get("tp1_hit", False))
+
+        if heat_after > self.PORTFOLIO_HEAT_CAP_PCT:
+            reason = f"HeatCap({heat_after:.2f}%>{self.PORTFOLIO_HEAT_CAP_PCT}%)"
+            self.last_heat_reason = reason
+            return False, round(heat_pct, 2), reason
+
+        if new_direction and same_dir_count >= self.SAME_DIRECTION_CAP:
+            reason = f"SameDirCap({same_dir_count}>={self.SAME_DIRECTION_CAP})"
+            self.last_heat_reason = reason
+            return False, round(heat_pct, 2), reason
+
+        self.last_heat_reason = ""
+        return True, round(heat_pct, 2), ""
+
+    def portfolio_heat_ok(self, active_trades, new_direction: str = None) -> Tuple[bool, float]:
+        """Purane 2-tuple callers ke liye wrapper."""
+        ok, heat_pct, _ = self.check_portfolio(active_trades, new_direction=new_direction)
+        return ok, heat_pct
+
+    # -----------------------------------------------------------------
+    # DASHBOARD STATUS
+    # -----------------------------------------------------------------
+    def status(self, active_trades=None) -> dict:
+        capital = self.total_capital_usd()
+        trades = list(active_trades.values()) if isinstance(active_trades, dict) else list(active_trades or [])
+        open_risk = self.open_risk(trades)
+        stats = self._equity_stats(capital)
+        defense_mult, defense_reason = self._get_defense_state(account_balance=capital)
+        left, tag = self._loss_budget_left(capital, open_risk)
+        assets = []
+        for a in Config.ASSETS:
+            usd = self._get_asset_allotment_usd(a, capital)
+            assets.append({
+                "asset": a,
+                "allotment_inr": round(usd * self.USD_INR_RATE, 0),
+                "max_risk_inr_full_size": round(usd * self.MAX_RISK_PER_TRADE_PCT / 100.0 * self.USD_INR_RATE, 0),
+            })
+        return {
+            "preset": self.preset, "mode": self.ALLOTMENT_MODE,
+            "capital_usd": round(capital, 2), "capital_inr": round(capital * self.USD_INR_RATE, 0),
+            "open_risk_usd": round(open_risk, 2),
+            "heat_pct": round(open_risk / capital * 100.0, 2) if capital > 0 else 0.0,
+            "heat_cap_pct": self.PORTFOLIO_HEAT_CAP_PCT,
+            "drawdown_pct": round(stats["drawdown_pct"], 2),
+            "closed_trades_counted": stats["trades"],
+            "defense_mult": defense_mult, "defense_reason": defense_reason,
+            "loss_budget_left_usd": (round(left, 2) if left is not None else None),
+            "loss_budget_scope": tag,
+            "max_leverage": min(float(getattr(Config, "MAX_LEVERAGE", 5.0)), self.SURVIVAL_MAX_LEVERAGE),
+            "max_risk_per_trade_pct": self.MAX_RISK_PER_TRADE_PCT,
+            "assets": assets,
+        }
 
 # =====================================================================
 # INSTITUTIONAL SIGNAL ENGINE
