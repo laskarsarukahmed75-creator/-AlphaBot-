@@ -1,50 +1,103 @@
-import requests
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor
+from typing import Dict, Optional, Tuple
+import requests
+
 
 class MultiExchangeOIFetcher:
-    def __init__(self):
+    def __init__(self, cache_ttl: float = 20.0, timeout: float = 4.0):
+        self.cache_ttl = cache_ttl
+        self.timeout = timeout
         self.session = requests.Session()
-        self.session.headers.update({'User-Agent': 'AlphaBot-Engine'})
+        self.session.headers.update({"User-Agent": "AlphaBot-Engine"})
+        self._executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="oi_fetch")
+        self._cache: Dict[Tuple[str, str], Tuple[float, Optional[float]]] = {}
+        self._last_valid: Dict[Tuple[str, str], float] = {}
 
-    def get_binance_oi(self, symbol: str) -> float:
+    def _get_cached(self, exchange: str, symbol: str) -> Tuple[bool, Optional[float]]:
+        key = (exchange, symbol.upper())
+        entry = self._cache.get(key)
+        if entry and (time.monotonic() - entry[0]) < self.cache_ttl:
+            return True, entry[1]
+        return False, None
+
+    def _set_cached(self, exchange: str, symbol: str, value: Optional[float]) -> Optional[float]:
+        key = (exchange, symbol.upper())
+        self._cache[key] = (time.monotonic(), value)
+        if value is not None:
+            self._last_valid[key] = value
+            return value
+        return self._last_valid.get(key)
+
+    def get_binance_oi(self, symbol: str) -> Optional[float]:
+        sym = symbol.upper()
+        hit, val = self._get_cached("Binance", sym)
+        if hit:
+            return val
         try:
-            url = f"https://fapi.binance.com/fapi/v1/openInterest?symbol={symbol}"
-            res = self.session.get(url, timeout=3)
-            return float(res.json()['openInterest'])
+            url = "https://fapi.binance.com/fapi/v1/openInterest"
+            res = self.session.get(url, params={"symbol": sym}, timeout=self.timeout)
+            if res.status_code == 200:
+                data = res.json()
+                raw_oi = data.get("openInterest") if isinstance(data, dict) else None
+                if raw_oi is not None:
+                    return self._set_cached("Binance", sym, float(raw_oi))
         except Exception as e:
-            logging.warning(f"Binance OI error for {symbol}: {e}")
-            return None
+            logging.debug(f"Binance OI skipped for {sym}: {e}")
+        return self._set_cached("Binance", sym, None)
 
-    def get_bybit_oi(self, symbol: str) -> float:
+    def get_bybit_oi(self, symbol: str) -> Optional[float]:
+        sym = symbol.upper()
+        hit, val = self._get_cached("Bybit", sym)
+        if hit:
+            return val
         try:
-            url = f"https://api.bybit.com/v5/market/tickers?category=linear&symbol={symbol}"
-            res = self.session.get(url, timeout=3)
-            return float(res.json()['result']['list'][0]['openInterest'])
+            url = "https://api.bybit.com/v5/market/tickers"
+            res = self.session.get(
+                url,
+                params={"category": "linear", "symbol": sym},
+                timeout=self.timeout,
+            )
+            if res.status_code == 200:
+                data = res.json()
+                items = data.get("result", {}).get("list", []) if isinstance(data, dict) else []
+                if items and isinstance(items[0], dict) and items[0].get("openInterest") is not None:
+                    return self._set_cached("Bybit", sym, float(items[0]["openInterest"]))
         except Exception as e:
-            logging.warning(f"Bybit OI error for {symbol}: {e}")
-            return None
+            logging.debug(f"Bybit OI skipped for {sym}: {e}")
+        return self._set_cached("Bybit", sym, None)
 
-    def get_okx_oi(self, symbol: str) -> float:
+    def get_okx_oi(self, symbol: str) -> Optional[float]:
+        sym = symbol.upper()
+        hit, val = self._get_cached("OKX", sym)
+        if hit:
+            return val
         try:
-            # Normalize BTCUSDT to BTC-USDT-SWAP
-            base = symbol.replace("USDT", "")
+            base = sym.replace("USDT", "")
             okx_sym = f"{base}-USDT-SWAP"
-            url = f"https://www.okx.com/api/v5/public/open-interest?instId={okx_sym}"
-            res = self.session.get(url, timeout=3)
-            return float(res.json()['data'][0]['oi'])
+            url = "https://www.okx.com/api/v5/public/open-interest"
+            res = self.session.get(url, params={"instId": okx_sym}, timeout=self.timeout)
+            if res.status_code == 200:
+                data = res.json()
+                items = data.get("data", []) if isinstance(data, dict) else []
+                if items and isinstance(items[0], dict) and items[0].get("oi") is not None:
+                    return self._set_cached("OKX", sym, float(items[0]["oi"]))
         except Exception as e:
-            logging.warning(f"OKX OI error for {symbol}: {e}")
-            return None
+            logging.debug(f"OKX OI skipped for {sym}: {e}")
+        return self._set_cached("OKX", sym, None)
 
     def fetch_composite_oi(self, symbol: str) -> dict:
-        """Fetches OI in parallel and returns exchange-specific values."""
-        with ThreadPoolExecutor(max_workers=3) as executor:
-            fut_binance = executor.submit(self.get_binance_oi, symbol)
-            fut_bybit = executor.submit(self.get_bybit_oi, symbol)
-            fut_okx = executor.submit(self.get_okx_oi, symbol)
-            return {
-                "Binance": fut_binance.result(),
-                "Bybit": fut_bybit.result(),
-                "OKX": fut_okx.result()
-            }
+        """Fetches OI across exchanges using a reusable thread pool and short cache."""
+        fut_binance = self._executor.submit(self.get_binance_oi, symbol)
+        fut_bybit = self._executor.submit(self.get_bybit_oi, symbol)
+        fut_okx = self._executor.submit(self.get_okx_oi, symbol)
+        return {
+            "Binance": fut_binance.result(),
+            "Bybit": fut_bybit.result(),
+            "OKX": fut_okx.result(),
+        }
+
+    def shutdown(self):
+        self._executor.shutdown(wait=False)
+        self.session.close()
