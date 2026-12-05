@@ -4239,7 +4239,9 @@ class AIOrchestrator:
 # =====================================================================
 def start_health_server(orchestrator):
     port = int(os.environ.get("PORT", 10000))
+    owner_name = "Saruk Ahmed Laskar"
 
+    # ─── helpers (unchanged logic) ───────────────────────────────────
     def _to_float(val, default: float = 0.0) -> float:
         try:
             num = float(val)
@@ -4254,23 +4256,55 @@ def start_health_server(orchestrator):
             return default
 
     def _token_ok(token: str) -> bool:
-        return bool(Config.DASHBOARD_TOKEN) and hmac.compare_digest(str(token or ""), Config.DASHBOARD_TOKEN)
+        return bool(Config.DASHBOARD_TOKEN) and hmac.compare_digest(
+            str(token or ""), Config.DASHBOARD_TOKEN
+        )
 
-    def _ctl_form(action: str, label: str, extra: Optional[dict] = None) -> str:
+    # ─── redesigned control form helper ─────────────────────────────
+    def _ctl_form(action, label, extra=None, kind="primary"):
         if not Config.DASHBOARD_TOKEN:
-            return "<span style='color:#8b949e;font-size:11px'>(DASHBOARD_TOKEN set karein)</span>"
+            return "<span class='tok-missing'>⚠️ DASHBOARD_TOKEN set karein</span>"
         hidden = "".join(
             f"<input type='hidden' name='{html.escape(str(k))}' value='{html.escape(str(v))}'>"
             for k, v in (extra or {}).items()
         )
         return (
-            f"<form method='post' action='{action}' style='display:inline'>{hidden}"
-            f"<input type='password' name='token' placeholder='token' "
-            f"style='width:68px;font-size:11px;padding:3px 6px;border-radius:5px;"
-            f"border:1px solid #30363d;background:#090d16;color:#e6edf3'> "
-            f"<button class='btn' type='submit' style='border:0;cursor:pointer'>{label}</button></form>"
+            f"<form method='post' action='{action}' class='ctl-form'>{hidden}"
+            f"<input type='password' name='token' placeholder='••••' class='tok-input'>"
+            f"<button class='btn-ctl btn-{kind}' type='submit'>{label}</button></form>"
         )
 
+    # ─── sparkline helper (pure SVG, safe-fallback) ─────────────────
+    def _sparkline(asset: str) -> str:
+        try:
+            with orchestrator.topology.lock:
+                candles = orchestrator.topology.get_completed(asset, 900)
+            if len(candles) < 5:
+                return ""
+            recent = candles[-24:]
+            prices = [float(c["close"]) for c in recent]
+            p_min, p_max = min(prices), max(prices)
+            p_range = (p_max - p_min) or 1.0
+            w, h = 220.0, 42.0
+            pts = []
+            for i, p in enumerate(prices):
+                x = i / max(len(prices) - 1, 1) * w
+                y = h - ((p - p_min) / p_range) * (h - 4) - 2
+                pts.append(f"{x:.1f},{y:.1f}")
+            rising = prices[-1] >= prices[0]
+            color = "#00e676" if rising else "#ff3b5c"
+            glow = "rgba(0,230,118,.35)" if rising else "rgba(255,59,92,.35)"
+            pts_str = " ".join(pts)
+            return (
+                f'<svg class="spark" viewBox="0 0 {int(w)} {int(h)}" '
+                f'preserveAspectRatio="none" style="filter:drop-shadow(0 0 6px {glow})">'
+                f'<polyline fill="none" stroke="{color}" stroke-width="1.8" '
+                f'stroke-linejoin="round" stroke-linecap="round" points="{pts_str}"/></svg>'
+            )
+        except Exception:
+            return ""
+
+    # ─── HTTP handler ───────────────────────────────────────────────
     class H(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
@@ -4297,6 +4331,7 @@ def start_health_server(orchestrator):
             loss_pct = round((losses / closed_total * 100.0), 1) if closed_total > 0 else 0.0
             return {
                 "version": "11.0-PRO",
+                "owner": owner_name,
                 "uptime_s": max(0, int(time.time() - orchestrator.start_time)),
                 "assets": {a: dict(orchestrator.asset_state.get(a, {})) for a in Config.ASSETS},
                 "active_trades": trades,
@@ -4304,25 +4339,20 @@ def start_health_server(orchestrator):
                 "radar": orchestrator.impulse.radar(),
                 "circuit_breakers": {"mcb": mcb, "daily": dcb, "weekly": wcb},
                 "performance": {
-                    "wins": wins,
-                    "losses": losses,
+                    "wins": wins, "losses": losses,
                     "closed_trades": closed_total,
-                    "win_pct": win_pct,
-                    "loss_pct": loss_pct,
+                    "win_pct": win_pct, "loss_pct": loss_pct,
                 },
                 "memory": {
                     k: mem.get(k)
                     for k in (
-                        "accepted_signals_count",
-                        "rejected_signals_count",
-                        "total_trades_closed",
-                        "total_wins",
-                        "total_losses",
-                        "total_pnl",
+                        "accepted_signals_count", "rejected_signals_count",
+                        "total_trades_closed", "total_wins", "total_losses", "total_pnl",
                     )
                 },
             }
 
+        # ── POST: same logic ────────────────────────────────────────
         def do_POST(self):
             try:
                 length = _to_int(self.headers.get("Content-Length"), 0)
@@ -4360,11 +4390,12 @@ def start_health_server(orchestrator):
             self.send_header("Location", "/")
             self.end_headers()
 
+        # ── GET: same routing + full redesign below ────────────────
         def do_GET(self):
             path_only = self.path.split("?")[0]
 
             if path_only in ("/reset_mcb", "/close_trade"):
-                msg = "Yeh action ab sirf dashboard ke form (POST + token) se chalega.".encode("utf-8")
+                msg = "Yeh action sirf dashboard form (POST + token) se chalega.".encode("utf-8")
                 self.send_response(405)
                 self.send_header("Content-Type", "text/plain; charset=utf-8")
                 self.send_header("Content-Length", str(len(msg)))
@@ -4408,21 +4439,14 @@ def start_health_server(orchestrator):
                     conn = orchestrator.db._get_conn()
                     cur = conn.cursor()
                     cur.execute(
-                        "SELECT datetime(timestamp, 'unixepoch'), asset, price, score, reason, gate_name, regime, status "
-                        "FROM rejected_signals ORDER BY timestamp DESC LIMIT 50"
+                        "SELECT datetime(timestamp, 'unixepoch'), asset, price, score, reason, "
+                        "gate_name, regime, status FROM rejected_signals "
+                        "ORDER BY timestamp DESC LIMIT 50"
                     )
                     rows = cur.fetchall()
                     data = [
-                        {
-                            "time": r[0],
-                            "asset": r[1],
-                            "price": r[2],
-                            "score": r[3],
-                            "reason": r[4],
-                            "gate": r[5],
-                            "regime": r[6],
-                            "status": r[7],
-                        }
+                        {"time": r[0], "asset": r[1], "price": r[2], "score": r[3],
+                         "reason": r[4], "gate": r[5], "regime": r[6], "status": r[7]}
                         for r in rows
                     ]
                     self._json(data, 200)
@@ -4439,6 +4463,7 @@ def start_health_server(orchestrator):
                 return
 
             if path_only in ("/", "/health"):
+                # ─── SAME data extraction ──────────────────────────
                 mem = orchestrator.memory.get_or_create_state() or {}
                 session_uptime = max(0, int(time.time() - orchestrator.start_time))
                 sh, sm = session_uptime // 3600, (session_uptime % 3600) // 60
@@ -4461,18 +4486,33 @@ def start_health_server(orchestrator):
 
                 with orchestrator.trade_lock:
                     active_count = len(orchestrator.active_trades)
+                    active_assets = {t.get("asset") for t in orchestrator.active_trades.values()}
                 with orchestrator.pending_queue.lock:
                     pending_count = len(orchestrator.pending_queue.pending)
+                    pending_assets = {p.get("asset") for p in orchestrator.pending_queue.pending.values()}
 
-                reset_form = _ctl_form("/reset_mcb", "Reset")
-                cb_status = "<span class='pill pill-ok'>🟢 All CB Normal</span>"
+                cb_tripped = mcb_active or daily_active or weekly_active
+                reset_form = _ctl_form("/reset_mcb", "↺ Reset", kind="warning")
                 if mcb_active:
-                    cb_status = f"<span class='pill pill-bad'>🔴 MCB TRIPPED ({mcb_min}m left)</span> {reset_form}"
+                    cb_status = f"<span class='pill pill-bad'>🔴 MCB · {mcb_min}m</span> {reset_form}"
                 elif daily_active:
-                    cb_status = f"<span class='pill pill-bad'>🔴 Daily CB ({daily_min}m left)</span> {reset_form}"
+                    cb_status = f"<span class='pill pill-bad'>🔴 Daily CB · {daily_min}m</span> {reset_form}"
                 elif weekly_active:
-                    cb_status = f"<span class='pill pill-bad'>🔴 Weekly CB ({weekly_min}m left)</span> {reset_form}"
+                    cb_status = f"<span class='pill pill-bad'>🔴 Weekly CB · {weekly_min}m</span> {reset_form}"
+                else:
+                    cb_status = "<span class='pill pill-ok'>🟢 CB Normal</span>"
 
+                # ─── asset cards ────────────────────────────────────
+                asset_tints = {
+                    "BTCUSDT": "rgba(247,147,26,.10)",
+                    "ETHUSDT": "rgba(98,126,234,.10)",
+                    "SOLUSDT": "rgba(153,69,255,.10)",
+                }
+                symbol_glows = {
+                    "BTCUSDT": "linear-gradient(135deg,#f7931a,#ffb84d)",
+                    "ETHUSDT": "linear-gradient(135deg,#627eea,#8b9dff)",
+                    "SOLUSDT": "linear-gradient(135deg,#9945ff,#14f195)",
+                }
                 asset_cards_html = ""
                 non_zero_cvd_assets = 0
                 for a in Config.ASSETS:
@@ -4486,98 +4526,223 @@ def start_health_server(orchestrator):
                     rsi_val = _to_float(st.get("rsi"), 50.0)
                     adx_val = _to_float(st.get("adx"), 20.0)
                     abs_score = _to_int(st.get("absorption_score"), 0)
-                    abs_dir = html.escape(str(st.get("absorption_dir") or "N/A"))
-                    t15_txt = html.escape(str(st.get("trend") or "NEUTRAL"))
-                    t1h_txt = html.escape(str(st.get("htf_trend") or "NEUTRAL"))
-                    oi_q = html.escape(str(st.get("oi_quadrant") or "⚪ Neutral"))
-                    t15_cls = "badge-bull" if t15_txt == "BULLISH" else "badge-bear"
-                    t1h_cls = "badge-bull" if t1h_txt == "BULLISH" else "badge-bear"
-                    cvd_cls = "g" if cvd_val >= 0 else "r"
+                    abs_dir = str(st.get("absorption_dir") or "").upper()
+                    t15_txt = str(st.get("trend") or "NEUTRAL")
+                    t1h_txt = str(st.get("htf_trend") or "NEUTRAL")
+                    oi_q = str(st.get("oi_quadrant") or "⚪ Neutral")
+
+                    t15_cls = "badge badge-bull" if t15_txt == "BULLISH" else (
+                        "badge badge-bear" if t15_txt == "BEARISH" else "badge badge-neutral"
+                    )
+                    t1h_cls = "badge badge-bull" if t1h_txt == "BULLISH" else (
+                        "badge badge-bear" if t1h_txt == "BEARISH" else "badge badge-neutral"
+                    )
+                    t15_ico = "↗" if t15_txt == "BULLISH" else ("↘" if t15_txt == "BEARISH" else "•")
+                    t1h_ico = "↗" if t1h_txt == "BULLISH" else ("↘" if t1h_txt == "BEARISH" else "•")
+                    cvd_cls = "mono up" if cvd_val >= 0 else "mono down"
+                    cvd_arrow = "↗" if cvd_val >= 0 else "↘"
+
+                    bid_pct = (ob_rat / (1.0 + ob_rat)) * 100.0 if ob_rat > 0 else 50.0
+                    bid_pct = max(5.0, min(95.0, bid_pct))
+                    ask_pct = 100.0 - bid_pct
+
+                    abs_fill = max(0, min(100, abs_score))
+                    abs_bar_cls = "abs-buy" if abs_dir == "BUY" else (
+                        "abs-sell" if abs_dir == "SELL" else "abs-neutral"
+                    )
+                    abs_label = f"{abs_score} · {abs_dir or 'N/A'}"
+
+                    tint = asset_tints.get(a, "rgba(0,0,0,0)")
+                    sym_glow = symbol_glows.get(a, "linear-gradient(135deg,#00d4ff,#7c3aed)")
+
+                    if a in active_assets:
+                        footer_html = "<div class='asset-foot foot-active'>⚡ SIGNAL ACTIVE</div>"
+                    elif a in pending_assets:
+                        footer_html = "<div class='asset-foot foot-wait'>⏳ VERIFYING 5m…</div>"
+                    else:
+                        footer_html = "<div class='asset-foot foot-quiet'>💤 QUIET</div>"
+
+                    spark_svg = _sparkline(a)
+
                     asset_cards_html += f"""
-                    <div class="card">
-                        <div class="card-title">
-                            <span>{html.escape(str(Config.DISPLAY_NAMES.get(a, a)))}</span>
-                            <span class="price">${price_val:,.2f}</span>
+                    <div class="asset-card" style="--tint:{tint}">
+                        <div class="asset-head">
+                            <div class="asset-sym-wrap">
+                                <span class="asset-sym-dot" style="background:{sym_glow}"></span>
+                                <span class="asset-sym">{html.escape(str(Config.DISPLAY_NAMES.get(a, a)))}</span>
+                            </div>
+                            <span class="asset-price">${price_val:,.2f}</span>
                         </div>
-                        <div class="metrics-grid">
-                            <div>15m Trend: <span class="{t15_cls}">{t15_txt}</span></div>
-                            <div>1h Trend: <span class="{t1h_cls}">{t1h_txt}</span></div>
-                            <div>OI Flow: <b>{oi_q}</b></div>
-                            <div>Funding: <b>{fr_pct:+.4f}%</b></div>
-                            <div>OrderBook: <b>{ob_rat:.2f}x B/A</b></div>
-                            <div>RSI / ADX: <b>{rsi_val:.1f} / {adx_val:.1f}</b></div>
-                            <div>CVD: <b class="{cvd_cls}">{cvd_val:+,.1f}</b></div>
-                            <div>Absorption: <b>{abs_score} ({abs_dir})</b></div>
+                        {spark_svg}
+                        <div class="asset-body">
+                            <div class="asset-row">
+                                <span class="ar-lbl">15m Trend</span>
+                                <span class="{t15_cls}">{t15_ico} {html.escape(t15_txt)}</span>
+                            </div>
+                            <div class="asset-row">
+                                <span class="ar-lbl">1h Trend</span>
+                                <span class="{t1h_cls}">{t1h_ico} {html.escape(t1h_txt)}</span>
+                            </div>
+                            <div class="asset-row">
+                                <span class="ar-lbl">OI Flow</span>
+                                <span class="badge badge-neutral">{html.escape(oi_q)}</span>
+                            </div>
+                            <div class="asset-row">
+                                <span class="ar-lbl">Funding</span>
+                                <b class="mono">{fr_pct:+.4f}%</b>
+                            </div>
+                            <div class="asset-row">
+                                <span class="ar-lbl">OrderBook</span>
+                                <div class="ob-wrap">
+                                    <span class="mono">{ob_rat:.2f}×</span>
+                                    <div class="ob-bar" title="Bid {bid_pct:.0f}% / Ask {ask_pct:.0f}%">
+                                        <div class="ob-bid" style="width:{bid_pct:.1f}%"></div>
+                                        <div class="ob-ask" style="width:{ask_pct:.1f}%"></div>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="asset-row">
+                                <span class="ar-lbl">RSI / ADX</span>
+                                <b class="mono">{rsi_val:.1f} / {adx_val:.1f}</b>
+                            </div>
+                            <div class="asset-row">
+                                <span class="ar-lbl">CVD</span>
+                                <b class="{cvd_cls}">{cvd_arrow} {cvd_val:+,.1f}</b>
+                            </div>
+                            <div class="asset-row">
+                                <span class="ar-lbl">Absorption</span>
+                                <div class="abs-wrap">
+                                    <div class="abs-bar">
+                                        <div class="abs-fill {abs_bar_cls}" style="width:{abs_fill}%"></div>
+                                    </div>
+                                    <span class="mono abs-lbl">{html.escape(abs_label)}</span>
+                                </div>
+                            </div>
                         </div>
+                        {footer_html}
                     </div>"""
 
+                # ─── pending rows ───────────────────────────────────
                 pending_rows = ""
                 with orchestrator.pending_queue.lock:
                     for _, p in orchestrator.pending_queue.pending.items():
                         dir_txt = html.escape(str(p.get("direction") or ""))
-                        dir_cls = "g" if dir_txt == "BUY" else "r"
+                        dir_cls = "up" if dir_txt == "BUY" else "down"
                         pending_rows += (
-                            f"<tr><td><b>{html.escape(str(p.get('asset', '')))}</b></td>"
-                            f"<td class='{dir_cls}'>{dir_txt}</td>"
-                            f"<td>${_to_float(p.get('entry'), 0.0):,.2f}</td>"
-                            f"<td>{html.escape(str(p.get('score', 0)))}</td>"
+                            f"<tr>"
+                            f"<td><b>{html.escape(str(p.get('asset', '')))}</b></td>"
+                            f"<td><span class='{dir_cls} mono'>{dir_txt}</span></td>"
+                            f"<td class='mono'>${_to_float(p.get('entry'), 0.0):,.2f}</td>"
+                            f"<td class='mono'><b>{html.escape(str(p.get('score', 0)))}</b></td>"
                             f"<td>{html.escape(str(p.get('confidence', '')))}</td>"
-                            f"<td><span class='pill pill-warn'>Waiting 5m + OB Check...</span></td></tr>"
+                            f"<td><span class='pill pill-warn'>⏳ Waiting 5m + OB…</span></td>"
+                            f"</tr>"
                         )
                 if not pending_rows:
-                    pending_rows = "<tr><td colspan='6' style='color:#8b949e'>No signals waiting in 5m verification queue</td></tr>"
+                    pending_rows = (
+                        "<tr><td colspan='6'><div class='empty-state'>"
+                        "<div class='empty-ico'>⏳</div>"
+                        "<div class='empty-title'>No signals waiting</div>"
+                        "<div class='empty-sub'>5m verification queue is empty</div>"
+                        "</div></td></tr>"
+                    )
 
+                # ─── active rows ────────────────────────────────────
                 active_rows = ""
                 with orchestrator.trade_lock:
                     for tid, trade in orchestrator.active_trades.items():
                         asset_sym = str(trade.get("asset", ""))
                         entry_px = _to_float(trade.get("entry"), 0.0)
-                        curr = _to_float(orchestrator.asset_state.get(asset_sym, {}).get("price"), entry_px)
+                        curr = _to_float(
+                            orchestrator.asset_state.get(asset_sym, {}).get("price"), entry_px
+                        )
                         direction = str(trade.get("direction") or "BUY")
                         pnl = (curr - entry_px) if direction == "BUY" else (entry_px - curr)
                         pnl_pct = (pnl / entry_px * 100.0) if entry_px else 0.0
-                        cls = "g" if pnl >= 0 else "r"
-                        dir_cls = "g" if direction == "BUY" else "r"
-                        tp_status = (
-                            "TP2 Locked 🔒"
-                            if trade.get("tp2_hit")
-                            else ("TP1 Hit (BE) 🛡️" if trade.get("tp1_hit") else "Open (Waiting TP1)")
-                        )
-                        btn = _ctl_form("/close_trade", "Close", {"id": tid})
+                        pnl_cls = "up" if pnl >= 0 else "down"
+                        pnl_arrow = "▲" if pnl >= 0 else "▼"
+                        dir_cls = "up" if direction == "BUY" else "down"
+
+                        if trade.get("tp2_hit"):
+                            tp_status = "<span class='pill pill-ok'>🔒 TP2 Locked</span>"
+                            row_stage = "stage-tp2"
+                        elif trade.get("tp1_hit"):
+                            tp_status = "<span class='pill pill-warn'>🛡️ TP1 Hit · BE</span>"
+                            row_stage = "stage-tp1"
+                        else:
+                            tp_status = "<span class='pill pill-accent'>⏳ Waiting TP1</span>"
+                            row_stage = "stage-open"
+
+                        btn = _ctl_form("/close_trade", "× Close", {"id": tid}, kind="danger")
                         active_rows += (
-                            f"<tr><td>#{html.escape(str(tid))}</td>"
+                            f"<tr class='{row_stage}'>"
+                            f"<td class='mono'>#{html.escape(str(tid))}</td>"
                             f"<td><b>{html.escape(asset_sym)}</b></td>"
-                            f"<td class='{dir_cls}'><b>{html.escape(direction)}</b></td>"
-                            f"<td>${entry_px:,.2f}</td>"
-                            f"<td>${curr:,.2f}</td>"
-                            f"<td>${_to_float(trade.get('sl'), 0.0):,.2f}</td>"
-                            f"<td>${_to_float(trade.get('tp1'), 0.0):,.2f} / "
-                            f"${_to_float(trade.get('tp2'), 0.0):,.2f} / "
-                            f"${_to_float(trade.get('tp3'), 0.0):,.2f}</td>"
-                            f"<td><b>{html.escape(tp_status)}</b></td>"
-                            f"<td class='{cls}'>${pnl:+,.2f} ({pnl_pct:+.2f}%)</td>"
-                            f"<td>{btn}</td></tr>"
+                            f"<td class='{dir_cls} mono'><b>{html.escape(direction)}</b></td>"
+                            f"<td class='mono'>${entry_px:,.2f}</td>"
+                            f"<td class='mono'>${curr:,.2f}</td>"
+                            f"<td class='mono'>${_to_float(trade.get('sl'), 0.0):,.2f}</td>"
+                            f"<td class='mono tp-cell'>"
+                            f"<span class='tp-num'>${_to_float(trade.get('tp1'), 0.0):,.2f}</span> "
+                            f"<span class='tp-sep'>/</span> "
+                            f"<span class='tp-num'>${_to_float(trade.get('tp2'), 0.0):,.2f}</span> "
+                            f"<span class='tp-sep'>/</span> "
+                            f"<span class='tp-num'>${_to_float(trade.get('tp3'), 0.0):,.2f}</span>"
+                            f"</td>"
+                            f"<td>{tp_status}</td>"
+                            f"<td class='{pnl_cls} mono'><b>{pnl_arrow} ${pnl:+,.2f}</b>"
+                            f"<span class='pnl-pct'>({pnl_pct:+.2f}%)</span></td>"
+                            f"<td>{btn}</td>"
+                            f"</tr>"
                         )
                 if not active_rows:
-                    active_rows = "<tr><td colspan='10' style='color:#8b949e'>No active trades open right now</td></tr>"
+                    active_rows = (
+                        "<tr><td colspan='10'><div class='empty-state'>"
+                        "<div class='empty-ico'>🛌</div>"
+                        "<div class='empty-title'>No active trades</div>"
+                        "<div class='empty-sub'>Waiting for next signal…</div>"
+                        "</div></td></tr>"
+                    )
 
+                # ─── observations ───────────────────────────────────
                 observations = orchestrator.db.get_recent_observations(15) or []
                 obs_rows = ""
                 for obs in observations:
                     st_raw = str(obs.get("status") or "NO SETUP")
-                    st_cls = f"status-{st_raw.replace(' ', '-')}"
+                    st_pill = (
+                        f"<span class='pill pill-bad'>× {html.escape(st_raw)}</span>"
+                        if st_raw in ("REJECTED",)
+                        else f"<span class='pill pill-muted'>{html.escape(st_raw)}</span>"
+                        if st_raw in ("NO SETUP", "WATCH")
+                        else f"<span class='pill pill-ok'>✓ {html.escape(st_raw)}</span>"
+                        if st_raw == "VALID"
+                        else f"<span class='pill pill-accent'>⚡ {html.escape(st_raw)}</span>"
+                        if st_raw == "HIGH"
+                        else f"<span class='pill pill-extreme'>🔥 {html.escape(st_raw)}</span>"
+                        if st_raw == "EXTREME"
+                        else f"<span class='pill pill-muted'>{html.escape(st_raw)}</span>"
+                    )
                     obs_rows += (
-                        f"<tr><td><b>{html.escape(str(obs.get('asset', '')))}</b></td>"
-                        f"<td>{html.escape(str(obs.get('time', '')))}</td>"
-                        f"<td>${_to_float(obs.get('price'), 0.0):,.2f}</td>"
+                        f"<tr>"
+                        f"<td><b>{html.escape(str(obs.get('asset', '')))}</b></td>"
+                        f"<td class='mono dim'>{html.escape(str(obs.get('time', '')))}</td>"
+                        f"<td class='mono'>${_to_float(obs.get('price'), 0.0):,.2f}</td>"
                         f"<td>{html.escape(str(obs.get('direction', '')))}</td>"
-                        f"<td><b>{html.escape(str(obs.get('score', 0)))}</b></td>"
-                        f"<td class='{st_cls}'><b>{html.escape(st_raw)}</b></td>"
-                        f"<td style='text-align:left'>{html.escape(str(obs.get('reason', ''))[:95])}</td></tr>"
+                        f"<td class='mono'><b>{html.escape(str(obs.get('score', 0)))}</b></td>"
+                        f"<td>{st_pill}</td>"
+                        f"<td class='reason-cell'>{html.escape(str(obs.get('reason', ''))[:95])}</td>"
+                        f"</tr>"
                     )
                 if not obs_rows:
-                    obs_rows = "<tr><td colspan='7' style='color:#8b949e'>Waiting for next 15m candle close evaluation...</td></tr>"
+                    obs_rows = (
+                        "<tr><td colspan='7'><div class='empty-state'>"
+                        "<div class='empty-ico'>📡</div>"
+                        "<div class='empty-title'>Waiting for next 15m close</div>"
+                        "<div class='empty-sub'>Signal evaluations will appear here</div>"
+                        "</div></td></tr>"
+                    )
 
+                # ─── radar ──────────────────────────────────────────
                 radar = orchestrator.impulse.radar() or {}
                 radar_rows = ""
                 for a_sym in Config.ASSETS:
@@ -4589,169 +4754,640 @@ def start_health_server(orchestrator):
                     act_txt = (
                         f"{act_.get('direction')} {act_.get('kind')} [{act_.get('stage')}] "
                         f"str {act_.get('strength')} ({act_.get('age_min')}m)"
-                        if isinstance(act_, dict)
-                        else "-"
+                        if isinstance(act_, dict) else "-"
                     )
                     note_txt = html.escape(str(note_.get("text"))) if isinstance(note_, dict) else "-"
                     radar_rows += (
-                        f"<tr><td><b>{html.escape(str(a_sym))}</b></td>"
-                        f"<td>{html.escape(str(s5_.get('range_atr', '-')))} / {html.escape(str(s5_.get('vol_ratio', '-')))}x</td>"
-                        f"<td>{html.escape(str(s15_.get('range_atr', '-')))} / {html.escape(str(s15_.get('vol_ratio', '-')))}x</td>"
-                        f"<td>{html.escape(str(s15_.get('thrust_atr', '-')))}</td>"
+                        f"<tr>"
+                        f"<td><b>{html.escape(str(a_sym))}</b></td>"
+                        f"<td class='mono'>{html.escape(str(s5_.get('range_atr', '-')))} / "
+                        f"{html.escape(str(s5_.get('vol_ratio', '-')))}×</td>"
+                        f"<td class='mono'>{html.escape(str(s15_.get('range_atr', '-')))} / "
+                        f"{html.escape(str(s15_.get('vol_ratio', '-')))}×</td>"
+                        f"<td class='mono'>{html.escape(str(s15_.get('thrust_atr', '-')))}</td>"
                         f"<td>{html.escape(act_txt)}</td>"
-                        f"<td style='text-align:left'>{note_txt}</td></tr>"
+                        f"<td class='reason-cell'>{note_txt}</td>"
+                        f"</tr>"
                     )
                 p15 = Config.IMPULSE_PARAMS[900]
                 p5 = Config.IMPULSE_PARAMS[300]
-                radar_html = (
-                    "<h2>⚡ Impulse Radar (bot chup kyun hai?)</h2>"
-                    f"<div class='sub-note'>Trigger: 15m bar range &ge; {p15['range_mult']}x ATR "
-                    f"(5m: {p5['range_mult']}x) + body &ge; {p15['body_ratio']} + volume &ge; {p15['vol_mult']}x ya breakout. "
-                    f"Thrust: 4 bar ka net move &ge; {p15['thrust_mult']}x ATR.</div>"
-                    "<div class='table-wrap'><table><tr><th>Asset</th><th>5m Range/ATR · Vol</th><th>15m Range/ATR · Vol</th>"
-                    "<th>15m Thrust (ATR)</th><th>Active Impulse</th><th>Last Decision</th></tr>"
-                    f"{radar_rows}</table></div>"
-                )
 
+                # ─── funnel ─────────────────────────────────────────
                 fun = orchestrator.db.get_rejection_funnel(24) or {}
                 gate_rows = "".join(
-                    f"<tr><td style='text-align:left'>{html.escape(str(g.get('gate', '')))}</td><td>{_to_int(g.get('count'), 0)}</td></tr>"
+                    f"<tr><td class='reason-cell'>{html.escape(str(g.get('gate', '')))}</td>"
+                    f"<td class='mono'>{_to_int(g.get('count'), 0)}</td></tr>"
                     for g in (fun.get("gates") or [])
-                ) or "<tr><td colspan='2' style='color:#8b949e'>No data yet</td></tr>"
+                ) or "<tr><td colspan='2' class='dim'>No data yet</td></tr>"
                 reason_rows = "".join(
-                    f"<tr><td style='text-align:left'>{html.escape(str(r.get('reason', '')))}</td><td>{_to_int(r.get('count'), 0)}</td></tr>"
+                    f"<tr><td class='reason-cell'>{html.escape(str(r.get('reason', '')))}</td>"
+                    f"<td class='mono'>{_to_int(r.get('count'), 0)}</td></tr>"
                     for r in (fun.get("reasons") or [])
-                ) or "<tr><td colspan='2' style='color:#8b949e'>No data yet</td></tr>"
-                funnel_html = (
-                    "<h2>🧯 Signal Funnel (pichhle 24h: kaun sa gate sabse zyada rok raha hai)</h2>"
-                    "<div class='two-col'>"
-                    f"<div class='table-wrap'><table><tr><th>Gate</th><th>Count</th></tr>{gate_rows}</table></div>"
-                    f"<div class='table-wrap'><table><tr><th>Top Reasons</th><th>Count</th></tr>{reason_rows}</table></div>"
-                    "</div>"
-                )
+                ) or "<tr><td colspan='2' class='dim'>No data yet</td></tr>"
 
-                pnl_cls = "g" if total_pnl >= 0 else "r"
+                # ─── computed visual values ─────────────────────────
+                pnl_cls = "up" if total_pnl >= 0 else "down"
+                pnl_arrow = "▲" if total_pnl >= 0 else "▼"
+                pnl_glow_cls = "kpi-glow-up" if total_pnl >= 0 else "kpi-glow-down"
                 ratio_sum = win_pct + loss_pct
                 win_bar_w = (win_pct / ratio_sum * 100.0) if ratio_sum > 0 else 50.0
                 loss_bar_w = (loss_pct / ratio_sum * 100.0) if ratio_sum > 0 else 50.0
                 cvd_badge_cls = "pill-ok" if non_zero_cvd_assets > 0 else "pill-warn"
                 cvd_badge_txt = f"📊 CVD Active: {non_zero_cvd_assets}/{len(Config.ASSETS)}"
+                safe_owner = html.escape(owner_name)
+                hdr_cb_cls = "cb-tripped" if cb_tripped else ""
 
+                # ─── THE PAGE ───────────────────────────────────────
                 page = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AlphaBot v11.0 PRO · AI Command Deck</title>
 <meta http-equiv="refresh" content="15">
+<title>AlphaBot v11.0 PRO · {safe_owner}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
-*{{box-sizing:border-box}}
-body{{font-family:'Segoe UI',Roboto,Arial,sans-serif;background:radial-gradient(circle at 15% 0%,#152238 0%,#0b0e14 48%,#07090e 100%);color:#e6edf3;margin:0;padding:14px}}
-.header{{display:flex;justify-content:space-between;align-items:center;background:linear-gradient(135deg,rgba(22,27,34,.96),rgba(28,36,51,.96));padding:14px 18px;border-radius:14px;border:1px solid #30363d;margin-bottom:10px;flex-wrap:wrap;gap:10px;box-shadow:0 10px 26px rgba(0,0,0,.35)}}
-.header h1{{margin:0;font-size:19px;color:#79c0ff;letter-spacing:.2px}}
-.meta-bar{{font-size:12.5px;display:flex;align-items:center;flex-wrap:wrap;gap:8px}}
-.ai-strip{{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;background:rgba(13,17,23,.82);border:1px solid #21262d;border-radius:10px;padding:8px 14px;margin-bottom:14px;font-size:12px;color:#8b949e}}
-.ai-strip b{{color:#e6edf3;font-variant-numeric:tabular-nums}}
-.pill{{display:inline-block;padding:3px 9px;border-radius:999px;font-size:11.5px;font-weight:600}}
-.pill-ok{{background:rgba(63,185,80,.14);color:#3fb950;border:1px solid rgba(63,185,80,.35)}}
-.pill-bad{{background:rgba(248,81,73,.14);color:#ff7b72;border:1px solid rgba(248,81,73,.35)}}
-.pill-warn{{background:rgba(210,153,34,.14);color:#e3b341;border:1px solid rgba(210,153,34,.35)}}
-.stats-bar{{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:10px}}
-.stat-box{{background:linear-gradient(180deg,#161b22 0%,#12161f 100%);border:1px solid #30363d;padding:12px 10px;border-radius:12px;text-align:center;transition:transform .15s ease,border-color .15s ease}}
-.stat-box:hover{{transform:translateY(-2px);border-color:#58a6ff}}
-.stat-box .lbl{{font-size:12px;color:#8b949e}}
-.stat-box .val{{font-size:18px;font-weight:700;color:#fff;margin-top:5px;font-variant-numeric:tabular-nums}}
-.stat-box .sub{{font-size:11.5px;margin-top:3px;color:#8b949e;font-variant-numeric:tabular-nums}}
-.split-wrap{{background:#161b22;border:1px solid #30363d;border-radius:10px;padding:9px 12px;margin-bottom:16px}}
-.split-labels{{display:flex;justify-content:space-between;font-size:12px;margin-bottom:6px;font-variant-numeric:tabular-nums}}
-.split-track{{height:8px;border-radius:999px;background:#21262d;overflow:hidden;display:flex}}
-.split-win{{background:linear-gradient(90deg,#2ea043,#3fb950);height:100%}}
-.split-loss{{background:linear-gradient(90deg,#f85149,#da3633);height:100%}}
-.cards{{display:grid;grid-template-columns:repeat(auto-fit,minmax(285px,1fr));gap:12px;margin-bottom:18px}}
-.card{{background:linear-gradient(180deg,#161b22 0%,#121722 100%);border:1px solid #30363d;border-radius:12px;padding:14px;box-shadow:0 6px 16px rgba(0,0,0,.25)}}
-.card:hover{{border-color:#484f58}}
-.card-title{{font-size:16.5px;font-weight:700;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #21262d;padding-bottom:8px;margin-bottom:10px}}
-.price{{color:#3fb950;font-variant-numeric:tabular-nums}}
-.metrics-grid{{display:grid;grid-template-columns:1fr 1fr;gap:7px 10px;font-size:12.5px;color:#8b949e;font-variant-numeric:tabular-nums}}
-.metrics-grid b{{color:#e6edf3}}
-.badge-bull{{color:#3fb950;font-weight:700}}
-.badge-bear{{color:#f85149;font-weight:700}}
-h2{{font-size:15.5px;color:#79c0ff;margin:18px 0 8px}}
-.sub-note{{font-size:12px;color:#8b949e;margin-bottom:7px}}
-.table-wrap{{overflow-x:auto;background:#161b22;border:1px solid #30363d;border-radius:12px;margin-bottom:16px}}
-table{{border-collapse:collapse;width:100%;font-size:12.5px;font-variant-numeric:tabular-nums}}
-th,td{{border-bottom:1px solid #21262d;padding:8px 9px;text-align:center}}
-th{{background:#21262d;color:#9da7b3;font-weight:600}}
-tr:hover td{{background:rgba(177,186,196,.03)}}
-.g{{color:#3fb950;font-weight:700}}
-.r{{color:#f85149;font-weight:700}}
-.btn{{background:#da3633;color:#fff;padding:4px 10px;text-decoration:none;border-radius:5px;font-size:11.5px;font-weight:700}}
-.btn:hover{{background:#f85149}}
-.status-REJECTED{{color:#f85149}}
-.status-NO-SETUP{{color:#8b949e}}
-.status-WATCH{{color:#d29922}}
-.status-VALID{{color:#3fb950}}
-.status-HIGH{{color:#58a6ff}}
-.status-EXTREME{{color:#bc8cff}}
-.links{{display:flex;flex-wrap:wrap;gap:12px;padding:12px 14px;background:#161b22;border:1px solid #30363d;border-radius:12px}}
-.links a{{color:#58a6ff;text-decoration:none;font-size:13px;font-weight:500}}
-.links a:hover{{text-decoration:underline}}
-.two-col{{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}}
+:root {{
+  --bg-deep:#0a0e1a; --bg-card:#111827; --bg-card-2:#0d1523; --bg-elev:#1a2235;
+  --border:#1f2a3d; --border-hi:#2f3d54;
+  --accent:#00d4ff; --accent-2:#7c3aed; --accent-dim:rgba(0,212,255,.12);
+  --success:#00e676; --success-dim:rgba(0,230,118,.12);
+  --danger:#ff3b5c; --danger-dim:rgba(255,59,92,.12);
+  --warning:#ffb800; --warning-dim:rgba(255,184,0,.12);
+  --extreme:#a855f7; --extreme-dim:rgba(168,85,247,.12);
+  --text:#e8eef5; --muted:#8b95a7; --dim:#5a6577;
+  --mono:'JetBrains Mono','SF Mono','Courier New',monospace;
+  --sans:'Inter','SF Pro Display','Segoe UI',system-ui,-apple-system,sans-serif;
+  --sp1:4px; --sp2:8px; --sp3:12px; --sp4:16px; --sp5:24px;
+  --r-sm:6px; --r:12px; --r-lg:16px;
+  --sh-sm:0 1px 2px rgba(0,0,0,.35);
+  --sh-md:0 8px 24px rgba(0,0,0,.35),0 1px 2px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.03);
+  --sh-lg:0 20px 48px rgba(0,0,0,.5),0 8px 16px rgba(0,0,0,.4),inset 0 1px 0 rgba(255,255,255,.04);
+  --ease:cubic-bezier(.4,0,.2,1);
+}}
+* {{ box-sizing:border-box; }}
+html, body {{ margin:0; padding:0; }}
+body {{
+  font-family:var(--sans);
+  background:radial-gradient(ellipse at top,#0d1626 0%,#0a0e1a 45%,#050710 100%);
+  background-attachment:fixed;
+  color:var(--text);
+  min-height:100vh;
+  padding:16px 16px 32px;
+  font-size:14px;
+  line-height:1.5;
+  -webkit-font-smoothing:antialiased;
+}}
+.mono {{ font-family:var(--mono); font-variant-numeric:tabular-nums; }}
+.up {{ color:var(--success); }}
+.down {{ color:var(--danger); }}
+.dim {{ color:var(--dim); }}
+b {{ font-weight:700; }}
+
+/* ─── HEADER ─────────────────────────────────────── */
+.cmd-header {{
+  background:
+    linear-gradient(180deg, rgba(26,34,53,.7) 0%, rgba(15,20,32,.95) 100%);
+  border:1px solid var(--border);
+  border-radius:var(--r-lg);
+  padding:var(--sp3) var(--sp5);
+  margin-bottom:var(--sp4);
+  box-shadow:var(--sh-lg);
+  position:relative;
+  overflow:hidden;
+  transition:border-color .3s var(--ease);
+}}
+.cmd-header::after {{
+  content:''; position:absolute; bottom:0; left:0; right:0; height:1px;
+  background:linear-gradient(90deg, transparent, var(--accent) 20%, var(--accent-2) 50%, var(--accent) 80%, transparent);
+  opacity:.7;
+}}
+.cmd-header.cb-tripped {{
+  border-color:rgba(255,59,92,.5);
+  animation:cb-pulse 2s ease-in-out infinite;
+}}
+@keyframes cb-pulse {{
+  0%,100% {{ box-shadow:var(--sh-lg),0 0 0 rgba(255,59,92,0); }}
+  50% {{ box-shadow:var(--sh-lg),0 0 28px rgba(255,59,92,.35); }}
+}}
+.hdr-row {{ display:flex; align-items:center; justify-content:space-between; gap:var(--sp3); flex-wrap:wrap; }}
+.hdr-top {{ margin-bottom:var(--sp3); }}
+.brand {{ display:flex; align-items:center; gap:var(--sp3); flex-wrap:wrap; }}
+.logo-orb {{
+  width:44px; height:44px; border-radius:50%;
+  background:radial-gradient(circle at 30% 25%, #00d4ff 0%, #7c3aed 70%, #4a1d8f 100%);
+  display:flex; align-items:center; justify-content:center;
+  font-size:22px; color:#fff;
+  box-shadow:0 0 24px rgba(0,212,255,.4), inset 0 0 12px rgba(255,255,255,.3);
+  animation:orb-pulse 3.5s ease-in-out infinite;
+  flex-shrink:0;
+}}
+@keyframes orb-pulse {{
+  0%,100% {{ box-shadow:0 0 24px rgba(0,212,255,.4), inset 0 0 12px rgba(255,255,255,.3); }}
+  50% {{ box-shadow:0 0 36px rgba(0,212,255,.7), inset 0 0 16px rgba(255,255,255,.5); }}
+}}
+.brand-txt {{ display:flex; flex-direction:column; }}
+.brand-name {{
+  font-size:19px; font-weight:800; letter-spacing:-.02em;
+  background:linear-gradient(135deg, var(--text) 0%, var(--accent) 100%);
+  -webkit-background-clip:text; -webkit-text-fill-color:transparent;
+  background-clip:text;
+}}
+.brand-name .ver {{
+  font-family:var(--mono); font-size:11px; font-weight:600;
+  padding:2px 7px; margin-left:6px; border-radius:5px;
+  background:rgba(0,212,255,.15); color:var(--accent);
+  -webkit-text-fill-color:var(--accent);
+  border:1px solid rgba(0,212,255,.3);
+  vertical-align:middle;
+}}
+.brand-tag {{ font-size:11.5px; color:var(--muted); letter-spacing:.02em; }}
+.owner-chip {{
+  display:inline-flex; align-items:center; gap:6px;
+  padding:5px 12px;
+  border-radius:999px;
+  font-size:12px; font-weight:600;
+  background:linear-gradient(135deg, rgba(168,85,247,.15), rgba(124,58,237,.15));
+  border:1px solid rgba(168,85,247,.35);
+  color:#d2a8ff;
+  backdrop-filter:blur(10px);
+}}
+.hdr-right {{ display:flex; align-items:center; gap:var(--sp3); }}
+.live-badge {{
+  display:inline-flex; align-items:center; gap:8px;
+  padding:6px 14px; border-radius:999px;
+  font-size:12px; font-weight:700; letter-spacing:.06em;
+  background:rgba(0,230,118,.12);
+  color:var(--success);
+  border:1px solid rgba(0,230,118,.35);
+  position:relative;
+}}
+.live-dot {{
+  width:8px; height:8px; border-radius:50%;
+  background:var(--success);
+  box-shadow:0 0 8px var(--success);
+  position:relative;
+}}
+.live-dot::after {{
+  content:''; position:absolute; inset:0; border-radius:50%;
+  background:var(--success);
+  animation:ping 1.5s cubic-bezier(0,0,.2,1) infinite;
+}}
+@keyframes ping {{
+  0% {{ transform:scale(1); opacity:.7; }}
+  80%,100% {{ transform:scale(2.5); opacity:0; }}
+}}
+.hdr-mid {{
+  padding-top:var(--sp3);
+  border-top:1px solid var(--border);
+  gap:var(--sp4);
+  justify-content:flex-start;
+}}
+.hdr-metric {{
+  display:inline-flex; align-items:center; gap:6px;
+  font-size:12.5px; color:var(--muted);
+}}
+.hdr-metric .k {{ font-weight:500; }}
+.hdr-metric b {{ color:var(--text); font-family:var(--mono); font-weight:600; }}
+.hdr-metric .ico {{ font-size:14px; }}
+.hdr-sep {{ width:1px; height:16px; background:var(--border-hi); }}
+
+/* ─── PILLS ──────────────────────────────────────── */
+.pill {{
+  display:inline-flex; align-items:center; gap:4px;
+  padding:4px 10px; border-radius:999px;
+  font-size:11.5px; font-weight:600; letter-spacing:.01em;
+  border:1px solid transparent; white-space:nowrap;
+}}
+.pill-ok {{ background:var(--success-dim); color:var(--success); border-color:rgba(0,230,118,.35); }}
+.pill-bad {{ background:var(--danger-dim); color:var(--danger); border-color:rgba(255,59,92,.35); }}
+.pill-warn {{ background:var(--warning-dim); color:var(--warning); border-color:rgba(255,184,0,.35); }}
+.pill-accent {{ background:var(--accent-dim); color:var(--accent); border-color:rgba(0,212,255,.35); }}
+.pill-extreme {{ background:var(--extreme-dim); color:var(--extreme); border-color:rgba(168,85,247,.35); }}
+.pill-muted {{ background:rgba(139,149,167,.1); color:var(--muted); border-color:rgba(139,149,167,.25); }}
+
+/* ─── KPI GRID ───────────────────────────────────── */
+.kpi-grid {{
+  display:grid; grid-template-columns:repeat(auto-fit, minmax(170px, 1fr));
+  gap:var(--sp3); margin-bottom:var(--sp4);
+}}
+.kpi {{
+  background:linear-gradient(180deg, #111827 0%, #0d1523 100%);
+  border:1px solid var(--border);
+  border-left:3px solid var(--accent);
+  border-radius:var(--r);
+  padding:var(--sp3) var(--sp4);
+  box-shadow:var(--sh-md);
+  transition:all .22s var(--ease);
+  position:relative;
+  overflow:hidden;
+}}
+.kpi::after {{
+  content:''; position:absolute; top:0; left:0; right:0; height:1px;
+  background:linear-gradient(90deg, transparent, rgba(255,255,255,.08), transparent);
+}}
+.kpi:hover {{
+  transform:translateY(-2px);
+  border-left-width:4px;
+  box-shadow:var(--sh-lg);
+}}
+.kpi.accent-success {{ border-left-color:var(--success); }}
+.kpi.accent-danger {{ border-left-color:var(--danger); }}
+.kpi.accent-warning {{ border-left-color:var(--warning); }}
+.kpi.accent-extreme {{ border-left-color:var(--extreme); }}
+.kpi.accent-accent {{ border-left-color:var(--accent); }}
+.kpi-head {{ display:flex; align-items:center; gap:8px; margin-bottom:8px; }}
+.kpi-icon {{
+  width:28px; height:28px; border-radius:8px;
+  display:inline-flex; align-items:center; justify-content:center;
+  background:rgba(255,255,255,.04);
+  border:1px solid var(--border-hi);
+  font-size:14px;
+}}
+.kpi.accent-success .kpi-icon {{ background:var(--success-dim); border-color:rgba(0,230,118,.3); }}
+.kpi.accent-danger .kpi-icon {{ background:var(--danger-dim); border-color:rgba(255,59,92,.3); }}
+.kpi.accent-warning .kpi-icon {{ background:var(--warning-dim); border-color:rgba(255,184,0,.3); }}
+.kpi.accent-extreme .kpi-icon {{ background:var(--extreme-dim); border-color:rgba(168,85,247,.3); }}
+.kpi.accent-accent .kpi-icon {{ background:var(--accent-dim); border-color:rgba(0,212,255,.3); }}
+.kpi-label {{
+  font-size:11.5px; font-weight:600; letter-spacing:.03em;
+  color:var(--muted); text-transform:uppercase;
+}}
+.kpi-val {{
+  font-family:var(--mono); font-size:26px; font-weight:700;
+  letter-spacing:-.02em; line-height:1.1;
+  color:var(--text);
+}}
+.kpi-val.up {{ color:var(--success); text-shadow:0 0 20px rgba(0,230,118,.25); }}
+.kpi-val.down {{ color:var(--danger); text-shadow:0 0 20px rgba(255,59,92,.25); }}
+.kpi-sub {{ font-size:11.5px; color:var(--muted); margin-top:4px; font-family:var(--mono); }}
+.kpi-glow-up {{ box-shadow:var(--sh-md), inset 0 0 24px rgba(0,230,118,.06); }}
+.kpi-glow-down {{ box-shadow:var(--sh-md), inset 0 0 24px rgba(255,59,92,.06); }}
+
+/* ─── SPLIT BAR ──────────────────────────────────── */
+.split-wrap {{
+  background:linear-gradient(180deg, #111827 0%, #0d1523 100%);
+  border:1px solid var(--border);
+  border-radius:var(--r);
+  padding:var(--sp3) var(--sp4);
+  margin-bottom:var(--sp4);
+  box-shadow:var(--sh-sm);
+}}
+.split-labels {{
+  display:flex; justify-content:space-between;
+  font-size:12px; font-weight:600;
+  margin-bottom:8px; font-family:var(--mono);
+}}
+.split-track {{
+  height:8px; border-radius:999px;
+  background:#1a2235; overflow:hidden;
+  display:flex;
+  box-shadow:inset 0 1px 2px rgba(0,0,0,.4);
+}}
+.split-win {{ background:linear-gradient(90deg,#00b359,#00e676); height:100%; transition:width .5s var(--ease); }}
+.split-loss {{ background:linear-gradient(90deg,#ff3b5c,#c81e3f); height:100%; transition:width .5s var(--ease); }}
+
+/* ─── ASSET CARDS ────────────────────────────────── */
+.cards-grid {{
+  display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr));
+  gap:var(--sp3); margin-bottom:var(--sp4);
+}}
+.asset-card {{
+  background:
+    radial-gradient(circle at 100% 0%, var(--tint, transparent) 0%, transparent 55%),
+    linear-gradient(180deg, #111827 0%, #0d1523 100%);
+  border:1px solid var(--border);
+  border-radius:var(--r);
+  padding:var(--sp4);
+  box-shadow:var(--sh-md);
+  transition:all .22s var(--ease);
+  position:relative;
+  overflow:hidden;
+}}
+.asset-card:hover {{
+  transform:translateY(-3px);
+  border-color:rgba(0,212,255,.4);
+  box-shadow:var(--sh-lg), 0 0 24px rgba(0,212,255,.08);
+}}
+.asset-head {{
+  display:flex; justify-content:space-between; align-items:center;
+  margin-bottom:var(--sp2);
+}}
+.asset-sym-wrap {{ display:flex; align-items:center; gap:8px; }}
+.asset-sym-dot {{
+  width:14px; height:14px; border-radius:50%;
+  box-shadow:0 0 10px currentColor;
+}}
+.asset-sym {{ font-size:15px; font-weight:700; letter-spacing:-.01em; }}
+.asset-price {{
+  font-family:var(--mono); font-size:20px; font-weight:700;
+  color:var(--text); letter-spacing:-.02em;
+}}
+.spark {{
+  width:100%; height:42px; display:block;
+  margin:6px 0 var(--sp3);
+}}
+.asset-body {{ display:flex; flex-direction:column; gap:8px; }}
+.asset-row {{
+  display:flex; justify-content:space-between; align-items:center;
+  font-size:12.5px; gap:8px;
+}}
+.ar-lbl {{ color:var(--muted); font-weight:500; flex-shrink:0; }}
+.badge {{
+  display:inline-flex; align-items:center; gap:4px;
+  padding:2px 8px; border-radius:6px;
+  font-size:11.5px; font-weight:700;
+}}
+.badge-bull {{ background:var(--success-dim); color:var(--success); }}
+.badge-bear {{ background:var(--danger-dim); color:var(--danger); }}
+.badge-neutral {{ background:rgba(139,149,167,.12); color:var(--muted); }}
+.ob-wrap {{ display:flex; align-items:center; gap:8px; }}
+.ob-bar {{
+  width:80px; height:6px; border-radius:999px;
+  background:#1a2235; overflow:hidden; display:flex;
+  box-shadow:inset 0 1px 2px rgba(0,0,0,.4);
+}}
+.ob-bid {{ background:linear-gradient(90deg,#00b359,#00e676); height:100%; }}
+.ob-ask {{ background:linear-gradient(90deg,#c81e3f,#ff3b5c); height:100%; }}
+.abs-wrap {{ display:flex; align-items:center; gap:8px; }}
+.abs-bar {{
+  width:80px; height:6px; border-radius:999px;
+  background:#1a2235; overflow:hidden;
+  box-shadow:inset 0 1px 2px rgba(0,0,0,.4);
+}}
+.abs-fill {{ height:100%; transition:width .4s var(--ease); }}
+.abs-buy {{ background:linear-gradient(90deg,#00b359,#00e676); box-shadow:0 0 8px rgba(0,230,118,.4); }}
+.abs-sell {{ background:linear-gradient(90deg,#c81e3f,#ff3b5c); box-shadow:0 0 8px rgba(255,59,92,.4); }}
+.abs-neutral {{ background:linear-gradient(90deg,#0891b2,#00d4ff); }}
+.abs-lbl {{ font-size:11px; color:var(--muted); }}
+.asset-foot {{
+  margin-top:var(--sp3); padding:8px var(--sp3);
+  border-radius:8px; text-align:center;
+  font-size:11.5px; font-weight:700; letter-spacing:.06em;
+}}
+.foot-active {{
+  background:var(--success-dim); color:var(--success);
+  border:1px solid rgba(0,230,118,.35);
+  animation:foot-pulse 2s ease-in-out infinite;
+}}
+@keyframes foot-pulse {{
+  0%,100% {{ box-shadow:0 0 0 rgba(0,230,118,0); }}
+  50% {{ box-shadow:0 0 16px rgba(0,230,118,.3); }}
+}}
+.foot-wait {{
+  background:var(--warning-dim); color:var(--warning);
+  border:1px solid rgba(255,184,0,.35);
+}}
+.foot-quiet {{
+  background:rgba(139,149,167,.08); color:var(--dim);
+  border:1px solid rgba(139,149,167,.2);
+}}
+
+/* ─── SECTIONS ───────────────────────────────────── */
+.section-title {{
+  display:flex; align-items:center; gap:10px;
+  margin:var(--sp5) 0 var(--sp3);
+  font-size:15px; font-weight:700;
+  letter-spacing:-.01em;
+}}
+.section-title::before {{
+  content:''; width:3px; height:16px; border-radius:2px;
+  background:linear-gradient(180deg, var(--accent), var(--accent-2));
+}}
+.sub-note {{ font-size:12px; color:var(--muted); margin-bottom:var(--sp3); }}
+
+/* ─── TABLES ─────────────────────────────────────── */
+.table-wrap {{
+  background:linear-gradient(180deg, #0f172a 0%, #0b1220 100%);
+  border:1px solid var(--border);
+  border-radius:var(--r);
+  overflow:hidden;
+  box-shadow:var(--sh-md);
+  margin-bottom:var(--sp4);
+}}
+.table-scroll {{ max-height:520px; overflow-y:auto; overflow-x:auto; }}
+table {{ border-collapse:collapse; width:100%; font-size:12.5px; }}
+thead th {{
+  position:sticky; top:0; z-index:10;
+  background:linear-gradient(180deg, #1a2332 0%, #131a26 100%);
+  color:var(--accent);
+  text-transform:uppercase;
+  font-size:10.5px; font-weight:700; letter-spacing:.08em;
+  padding:10px 10px; text-align:center;
+  border-bottom:1px solid var(--border-hi);
+}}
+tbody td {{
+  padding:9px 10px; text-align:center;
+  border-bottom:1px solid rgba(31,42,61,.6);
+  transition:background .15s var(--ease);
+}}
+tbody tr:nth-child(even) td {{ background:rgba(255,255,255,.012); }}
+tbody tr:hover td {{ background:rgba(0,212,255,.05); }}
+tbody tr:first-child td {{ transition:box-shadow .15s var(--ease); }}
+tbody tr:hover td:first-child {{ box-shadow:inset 2px 0 0 var(--accent); }}
+tr.stage-open td:first-child {{ box-shadow:inset 3px 0 0 var(--accent); }}
+tr.stage-tp1 td:first-child {{ box-shadow:inset 3px 0 0 var(--warning); }}
+tr.stage-tp2 td:first-child {{ box-shadow:inset 3px 0 0 var(--success); }}
+.reason-cell {{ text-align:left; color:var(--muted); font-size:12px; }}
+.tp-cell {{ font-size:11.5px; }}
+.tp-num {{ color:var(--text); }}
+.tp-sep {{ color:var(--dim); margin:0 2px; }}
+.pnl-pct {{ font-size:10.5px; color:var(--muted); display:block; }}
+
+/* ─── EMPTY STATE ────────────────────────────────── */
+.empty-state {{ padding:32px 16px; text-align:center; }}
+.empty-ico {{ font-size:32px; margin-bottom:8px; opacity:.7; }}
+.empty-title {{ font-size:14px; font-weight:600; color:var(--text); margin-bottom:4px; }}
+.empty-sub {{ font-size:12px; color:var(--muted); }}
+
+/* ─── FORMS / BUTTONS ────────────────────────────── */
+.ctl-form {{ display:inline-flex; align-items:center; gap:5px; }}
+.tok-input {{
+  width:56px; padding:4px 6px;
+  border-radius:6px;
+  border:1px solid var(--border);
+  background:#0a0e1a; color:var(--text);
+  font-size:11px; font-family:var(--mono);
+  transition:all .15s var(--ease);
+}}
+.tok-input:focus {{
+  outline:none; border-color:var(--accent);
+  box-shadow:0 0 0 2px rgba(0,212,255,.2);
+}}
+.tok-missing {{
+  font-size:10.5px; color:var(--warning);
+  background:var(--warning-dim);
+  padding:3px 8px; border-radius:5px;
+}}
+.btn-ctl {{
+  border:0; cursor:pointer;
+  padding:4px 10px; border-radius:6px;
+  font-size:11px; font-weight:700;
+  font-family:var(--sans); letter-spacing:.02em;
+  transition:all .15s var(--ease);
+}}
+.btn-primary {{ background:linear-gradient(135deg,#00d4ff,#0891b2); color:#001018; }}
+.btn-primary:hover {{ box-shadow:0 0 16px rgba(0,212,255,.4); transform:translateY(-1px); }}
+.btn-primary:active {{ transform:scale(.95); }}
+.btn-danger {{
+  background:linear-gradient(135deg,#ff3b5c,#c81e3f);
+  color:#fff; box-shadow:0 4px 12px rgba(255,59,92,.25);
+}}
+.btn-danger:hover {{ box-shadow:0 0 20px rgba(255,59,92,.5); transform:translateY(-1px); }}
+.btn-danger:active {{ transform:scale(.95); }}
+.btn-warning {{ background:linear-gradient(135deg,#ffb800,#d97706); color:#1a1a00; }}
+.btn-warning:hover {{ box-shadow:0 0 16px rgba(255,184,0,.4); transform:translateY(-1px); }}
+.btn-warning:active {{ transform:scale(.95); }}
+
+/* ─── LINKS DOCK ─────────────────────────────────── */
+.links-dock {{
+  display:flex; flex-wrap:wrap; gap:8px;
+  padding:var(--sp3);
+  background:rgba(17,24,39,.55);
+  backdrop-filter:blur(12px);
+  border:1px solid var(--border);
+  border-radius:var(--r);
+  margin:var(--sp4) 0;
+}}
+.links-dock a {{
+  display:inline-flex; align-items:center; gap:6px;
+  padding:7px 13px;
+  background:rgba(255,255,255,.03);
+  border:1px solid var(--border);
+  border-radius:8px;
+  color:var(--muted);
+  text-decoration:none;
+  font-size:12px; font-weight:600;
+  transition:all .15s var(--ease);
+}}
+.links-dock a:hover {{
+  background:rgba(0,212,255,.08);
+  border-color:var(--accent);
+  color:var(--text);
+  transform:translateY(-1px);
+  box-shadow:0 4px 12px rgba(0,212,255,.15);
+}}
+
+/* ─── FOOTER ─────────────────────────────────────── */
+.foot {{
+  display:flex; justify-content:space-between; align-items:center;
+  flex-wrap:wrap; gap:var(--sp3);
+  padding:var(--sp4) var(--sp5);
+  margin-top:var(--sp4);
+  border-radius:var(--r);
+  background:linear-gradient(180deg, #101725 0%, #080c14 100%);
+  border:1px solid var(--border);
+  color:var(--muted);
+  font-size:12px;
+  position:relative;
+  overflow:hidden;
+}}
+.foot::before {{
+  content:''; position:absolute; top:0; left:0; right:0; height:1px;
+  background:linear-gradient(90deg, transparent, var(--accent) 30%, var(--accent-2) 70%, transparent);
+  opacity:.5;
+}}
+.foot b {{ color:var(--text); }}
+.refresh-ring {{
+  display:inline-block; width:12px; height:12px;
+  border:2px solid var(--border-hi);
+  border-top-color:var(--accent);
+  border-radius:50%;
+  animation:spin 15s linear infinite;
+  vertical-align:middle;
+  margin-right:6px;
+}}
+@keyframes spin {{ from{{transform:rotate(0)}} to{{transform:rotate(360deg)}} }}
+
+/* ─── TWO-COL ───────────────────────────────────── */
+.two-col {{
+  display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr));
+  gap:var(--sp3);
+}}
+
+/* ─── RESPONSIVE ─────────────────────────────────── */
+@media (max-width: 720px) {{
+  body {{ padding:10px; }}
+  .cmd-header {{ padding:var(--sp3); }}
+  .kpi-grid {{ grid-template-columns:repeat(2, 1fr); gap:8px; }}
+  .kpi-val {{ font-size:22px; }}
+  .asset-price {{ font-size:17px; }}
+  .hdr-mid {{ gap:10px; }}
+}}
 </style>
 </head>
 <body>
-<div class="header">
-  <h1>🤖 AlphaBot v11.0 PRO · AI Command Deck</h1>
-  <div class="meta-bar">
-    <span class="pill pill-ok">🟢 Online ({html.escape(uptime_str)})</span>
-    <span>🕒 IST: <b>{html.escape(session_name)}</b></span>
-    <span>{cb_status}</span>
-    <span>😨 F&amp;G: <b>{html.escape(str(fg_val))}</b></span>
-  </div>
-</div>
 
-<div class="ai-strip">
-  <div>⚡ Engine Telemetry: <b>Active {active_count}</b> · <b>5m Queue {pending_count}</b> · <b>Assets {len(Config.ASSETS)}</b></div>
-  <div><span class="pill {cvd_badge_cls}">{html.escape(cvd_badge_txt)}</span> · Auto-Sync: <b>15s</b></div>
-</div>
+<header class="cmd-header {hdr_cb_cls}">
+  <div class="hdr-row hdr-top">
+    <div class="brand">
+      <div class="logo-orb">🤖</div>
+      <div class="brand-txt">
+        <div class="brand-name">AlphaBot<span class="ver">v11.0</span></div>
+        <div class="brand-tag">AI Command Deck · SMC + Scale-Out Engine</div>
+      </div>
+      <span class="owner-chip">👤 {safe_owner}</span>
+    </div>
+    <div class="hdr-right">
+      <span class="live-badge"><span class="live-dot"></span>LIVE</span>
+    </div>
+  </div>
+  <div class="hdr-row hdr-mid">
+    <div class="hdr-metric"><span class="ico">⏱️</span><span class="k">Uptime</span><b>{html.escape(uptime_str)}</b></div>
+    <div class="hdr-sep"></div>
+    <div class="hdr-metric"><span class="ico">🕒</span><span class="k">Session</span><b>{html.escape(session_name)}</b></div>
+    <div class="hdr-sep"></div>
+    <div class="hdr-metric"><span class="ico">😨</span><span class="k">F&amp;G</span><b>{html.escape(str(fg_val))}</b></div>
+    <div class="hdr-sep"></div>
+    <div class="hdr-metric"><span class="ico">🛡️</span>{cb_status}</div>
+    <div class="hdr-sep"></div>
+    <div class="hdr-metric">
+      <span class="pill pill-accent">⚡ Active {active_count}</span>
+      <span class="pill pill-warn">⏳ Queue {pending_count}</span>
+      <span class="pill {cvd_badge_cls}">{html.escape(cvd_badge_txt)}</span>
+    </div>
+  </div>
+</header>
 
-<div class="stats-bar">
-  <div class="stat-box">
-    <div class="lbl">Accepted Signals</div>
-    <div class="val g">{accepted_cnt}</div>
-    <div class="sub">Approved setups</div>
+<section class="kpi-grid">
+  <div class="kpi accent-success">
+    <div class="kpi-head"><div class="kpi-icon">🎯</div><div class="kpi-label">Accepted</div></div>
+    <div class="kpi-val up">{accepted_cnt}</div>
+    <div class="kpi-sub">Approved setups</div>
   </div>
-  <div class="stat-box">
-    <div class="lbl">Filtered / Rejected</div>
-    <div class="val r">{rejected_cnt}</div>
-    <div class="sub">Screened out</div>
+  <div class="kpi accent-danger">
+    <div class="kpi-head"><div class="kpi-icon">🛡️</div><div class="kpi-label">Rejected</div></div>
+    <div class="kpi-val down">{rejected_cnt}</div>
+    <div class="kpi-sub">Screened out</div>
   </div>
-  <div class="stat-box">
-    <div class="lbl">Profit (Wins)</div>
-    <div class="val g">{win_pct:.1f}%</div>
-    <div class="sub g">{wins} Wins</div>
+  <div class="kpi accent-success">
+    <div class="kpi-head"><div class="kpi-icon">🏆</div><div class="kpi-label">Win Rate</div></div>
+    <div class="kpi-val up">{win_pct:.1f}%</div>
+    <div class="kpi-sub">{wins} wins</div>
   </div>
-  <div class="stat-box">
-    <div class="lbl">Loss (Losses)</div>
-    <div class="val r">{loss_pct:.1f}%</div>
-    <div class="sub r">{losses} Losses</div>
+  <div class="kpi accent-danger">
+    <div class="kpi-head"><div class="kpi-icon">📉</div><div class="kpi-label">Loss Rate</div></div>
+    <div class="kpi-val down">{loss_pct:.1f}%</div>
+    <div class="kpi-sub">{losses} losses</div>
   </div>
-  <div class="stat-box">
-    <div class="lbl">Closed Trades</div>
-    <div class="val">{closed_total}</div>
-    <div class="sub">{wins}W / {losses}L</div>
+  <div class="kpi accent-accent">
+    <div class="kpi-head"><div class="kpi-icon">📊</div><div class="kpi-label">Closed</div></div>
+    <div class="kpi-val">{closed_total}</div>
+    <div class="kpi-sub">{wins}W · {losses}L</div>
   </div>
-  <div class="stat-box">
-    <div class="lbl">Cumulative Move (PnL)</div>
-    <div class="val {pnl_cls}">${total_pnl:+,.2f}</div>
-    <div class="sub">Net realized</div>
+  <div class="kpi accent-extreme {pnl_glow_cls}">
+    <div class="kpi-head"><div class="kpi-icon">💰</div><div class="kpi-label">PnL</div></div>
+    <div class="kpi-val {pnl_cls}">{pnl_arrow} ${total_pnl:+,.2f}</div>
+    <div class="kpi-sub">Net realized</div>
   </div>
-</div>
+</section>
 
 <div class="split-wrap">
   <div class="split-labels">
-    <span class="g">Profit Ratio: {win_pct:.1f}% ({wins}W)</span>
-    <span class="r">Loss Ratio: {loss_pct:.1f}% ({losses}L)</span>
+    <span class="up">Profit {win_pct:.1f}% · {wins}W</span>
+    <span class="down">Loss {loss_pct:.1f}% · {losses}L</span>
   </div>
   <div class="split-track">
     <div class="split-win" style="width:{win_bar_w:.1f}%"></div>
@@ -4759,28 +5395,78 @@ tr:hover td{{background:rgba(177,186,196,.03)}}
   </div>
 </div>
 
-<div class="cards">{asset_cards_html}</div>
-{radar_html}{funnel_html}
+<h2 class="section-title">🪙 Live Asset Panels</h2>
+<div class="cards-grid">{asset_cards_html}</div>
 
-<h2>⏳ 5m Pending Verification Queue (+ OrderBook Wall Check)</h2>
-<div class="table-wrap"><table><tr><th>Asset</th><th>Direction</th><th>Trigger Price</th><th>Score</th><th>Tier</th><th>Status</th></tr>{pending_rows}</table></div>
+<h2 class="section-title">⚡ Impulse Radar — "Bot chup kyun hai?"</h2>
+<div class="sub-note">
+  Trigger: 15m range ≥ {p15['range_mult']}× ATR (5m: {p5['range_mult']}×) ·
+  body ≥ {p15['body_ratio']} · vol ≥ {p15['vol_mult']}× ya breakout ·
+  Thrust: 4-bar net move ≥ {p15['thrust_mult']}× ATR
+</div>
+<div class="table-wrap"><div class="table-scroll"><table>
+<thead><tr>
+  <th>Asset</th><th>5m Range/ATR · Vol</th><th>15m Range/ATR · Vol</th>
+  <th>15m Thrust</th><th>Active Impulse</th><th>Last Decision</th>
+</tr></thead>
+<tbody>{radar_rows}</tbody>
+</table></div></div>
 
-<h2>⚡ Active Open Trades (3-Tier Scale-Out: TP1 / TP2 / TP3)</h2>
-<div class="table-wrap"><table><tr><th>ID</th><th>Asset</th><th>Dir</th><th>Entry</th><th>Current</th><th>SL</th><th>TP1 / TP2 / TP3</th><th>Scale-Out Stage</th><th>Unrealized</th><th>Action</th></tr>{active_rows}</table></div>
+<h2 class="section-title">🧯 Signal Funnel — 24h Gate Analysis</h2>
+<div class="two-col">
+  <div class="table-wrap"><div class="table-scroll"><table>
+    <thead><tr><th>Gate</th><th>Count</th></tr></thead>
+    <tbody>{gate_rows}</tbody>
+  </table></div></div>
+  <div class="table-wrap"><div class="table-scroll"><table>
+    <thead><tr><th>Top Reasons</th><th>Count</th></tr></thead>
+    <tbody>{reason_rows}</tbody>
+  </table></div></div>
+</div>
 
-<h2>📋 Latest 15m Signal Evaluations</h2>
-<div class="table-wrap"><table><tr><th>Asset</th><th>Time (UTC)</th><th>Price</th><th>Dir</th><th>Score</th><th>Status</th><th>Institutional Layer Breakdown</th></tr>{obs_rows}</table></div>
+<h2 class="section-title">⏳ 5m Verification Queue · OrderBook Wall Check</h2>
+<div class="table-wrap"><div class="table-scroll"><table>
+<thead><tr>
+  <th>Asset</th><th>Direction</th><th>Trigger Price</th><th>Score</th><th>Tier</th><th>Status</th>
+</tr></thead>
+<tbody>{pending_rows}</tbody>
+</table></div></div>
 
-<div class="links">
-  <a href="/observations" target="_blank">📄 View Observations JSON</a>
-  <a href="/rejections" target="_blank">📄 View Rejections JSON</a>
+<h2 class="section-title">⚡ Active Trades · 3-Tier Scale-Out</h2>
+<div class="table-wrap"><div class="table-scroll"><table>
+<thead><tr>
+  <th>ID</th><th>Asset</th><th>Dir</th><th>Entry</th><th>Current</th>
+  <th>SL</th><th>TP1 / TP2 / TP3</th><th>Scale-Out</th><th>Unrealized</th><th>Action</th>
+</tr></thead>
+<tbody>{active_rows}</tbody>
+</table></div></div>
+
+<h2 class="section-title">📋 Latest 15m Signal Evaluations</h2>
+<div class="table-wrap"><div class="table-scroll"><table>
+<thead><tr>
+  <th>Asset</th><th>Time (UTC)</th><th>Price</th><th>Dir</th><th>Score</th><th>Status</th><th>Institutional Breakdown</th>
+</tr></thead>
+<tbody>{obs_rows}</tbody>
+</table></div></div>
+
+<div class="links-dock">
+  <a href="/observations" target="_blank">📄 Observations</a>
+  <a href="/rejections" target="_blank">📄 Rejections</a>
   <a href="/api/state" target="_blank">🧩 API State</a>
   <a href="/api/diagnostics" target="_blank">🩺 Diagnostics</a>
-  <a href="/backtest?symbol=BTCUSDT&days=180" target="_blank">🧪 Run Backtest (BTC 180d)</a>
-  <a href="/backtest/result" target="_blank">📈 Backtest Result</a>
+  <a href="/backtest?symbol=BTCUSDT&days=180" target="_blank">🧪 Backtest BTC 180d</a>
+  <a href="/backtest/result" target="_blank">📈 Result</a>
 </div>
+
+<footer class="foot">
+  <div>🏛️ <b>AlphaBot v11.0 PRO</b> · SMC + Scale-Out + CB Shield</div>
+  <div><span class="refresh-ring"></span>Auto-Refresh · <b>15s</b></div>
+  <div>Owner: <b>{safe_owner}</b></div>
+</footer>
+
 </body>
 </html>"""
+
                 body = page.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -4816,5 +5502,3 @@ if __name__ == "__main__":
     else:
         bot = AIOrchestrator()
         bot.run()
-
-
