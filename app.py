@@ -4241,6 +4241,84 @@ def start_health_server(orchestrator):
     port = int(os.environ.get("PORT", 10000))
     owner_name = "Saruk Ahmed Laskar"
 
+    # ═══════════════════════════════════════════════════════════════════
+    # 🎨 FOOTER THEME SYSTEM — SIRF YAHAN CHANGE KARO
+    # ═══════════════════════════════════════════════════════════════════
+    # Preset options: "cyan_glass", "navy", "purple", "teal", "charcoal", "solid"
+    # Ya seedha color: "#1a2235", "rgb(26,34,53)", "linear-gradient(...)"
+    # ═══════════════════════════════════════════════════════════════════
+    FOOTER_THEME = "cyan_glass"
+
+    _FOOTER_PRESETS = {
+        "cyan_glass": {
+            "bg": "linear-gradient(180deg, rgba(0,212,255,.08) 0%, rgba(0,212,255,.02) 100%)",
+            "border": "1px solid rgba(0,212,255,.25)",
+            "glow": "0 4px 24px rgba(0,212,255,.08), inset 0 1px 0 rgba(255,255,255,.03)",
+            "topline": "linear-gradient(90deg, transparent, #00d4ff 20%, #7c3aed 80%, transparent)",
+            "blur": "blur(12px)",
+        },
+        "navy": {
+            "bg": "linear-gradient(180deg, #1a2235 0%, #0f1626 100%)",
+            "border": "1px solid #2a3448",
+            "glow": "0 4px 20px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.03)",
+            "topline": "linear-gradient(90deg, transparent, #00d4ff 20%, #7c3aed 80%, transparent)",
+            "blur": "none",
+        },
+        "purple": {
+            "bg": "linear-gradient(135deg, #1a0f2e 0%, #0d0518 100%)",
+            "border": "1px solid rgba(168,85,247,.3)",
+            "glow": "0 4px 24px rgba(168,85,247,.1), inset 0 1px 0 rgba(255,255,255,.03)",
+            "topline": "linear-gradient(90deg, transparent, #a855f7 20%, #00d4ff 80%, transparent)",
+            "blur": "none",
+        },
+        "teal": {
+            "bg": "linear-gradient(180deg, #0f2027 0%, #0a1418 100%)",
+            "border": "1px solid rgba(20,241,149,.2)",
+            "glow": "0 4px 24px rgba(20,241,149,.06), inset 0 1px 0 rgba(255,255,255,.03)",
+            "topline": "linear-gradient(90deg, transparent, #14f195 20%, #00d4ff 80%, transparent)",
+            "blur": "none",
+        },
+        "charcoal": {
+            "bg": "linear-gradient(180deg, #1c1815 0%, #0e0b09 100%)",
+            "border": "1px solid rgba(255,184,0,.18)",
+            "glow": "0 4px 24px rgba(255,184,0,.06), inset 0 1px 0 rgba(255,255,255,.03)",
+            "topline": "linear-gradient(90deg, transparent, #ffb800 20%, #ff3b5c 80%, transparent)",
+            "blur": "none",
+        },
+        "solid": {
+            "bg": "#151b28",
+            "border": "1px solid #2a3448",
+            "glow": "0 4px 20px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.03)",
+            "topline": "linear-gradient(90deg, transparent, #00d4ff 20%, #7c3aed 80%, transparent)",
+            "blur": "none",
+        },
+    }
+
+    def _resolve_footer_theme(theme):
+        if not isinstance(theme, str) or not theme:
+            return _FOOTER_PRESETS["cyan_glass"]
+        if theme in _FOOTER_PRESETS:
+            return _FOOTER_PRESETS[theme]
+        low = theme.lower().lstrip()
+        if low.startswith(("#", "rgb", "hsl")) or "gradient" in low:
+            return {
+                "bg": theme,
+                "border": "1px solid rgba(255,255,255,.06)",
+                "glow": "0 4px 20px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.03)",
+                "topline": "linear-gradient(90deg, transparent, #00d4ff 20%, #7c3aed 80%, transparent)",
+                "blur": "none",
+            }
+        logger.warning(f"Unknown FOOTER_THEME '{theme}', falling back to cyan_glass")
+        return _FOOTER_PRESETS["cyan_glass"]
+
+    _ft = _resolve_footer_theme(FOOTER_THEME)
+    FOOTER_BG = _ft["bg"]
+    FOOTER_BORDER = _ft["border"]
+    FOOTER_GLOW = _ft["glow"]
+    FOOTER_TOPLINE = _ft["topline"]
+    FOOTER_BLUR = _ft["blur"]
+    logger.info(f"🎨 Footer theme: {FOOTER_THEME}")
+
     # ─── helpers (unchanged logic) ───────────────────────────────────
     def _to_float(val, default: float = 0.0) -> float:
         try:
@@ -4260,7 +4338,6 @@ def start_health_server(orchestrator):
             str(token or ""), Config.DASHBOARD_TOKEN
         )
 
-    # ─── redesigned control form helper ─────────────────────────────
     def _ctl_form(action, label, extra=None, kind="primary"):
         if not Config.DASHBOARD_TOKEN:
             return "<span class='tok-missing'>⚠️ DASHBOARD_TOKEN set karein</span>"
@@ -4274,7 +4351,6 @@ def start_health_server(orchestrator):
             f"<button class='btn-ctl btn-{kind}' type='submit'>{label}</button></form>"
         )
 
-    # ─── sparkline helper (pure SVG, safe-fallback) ─────────────────
     def _sparkline(asset: str) -> str:
         try:
             with orchestrator.topology.lock:
@@ -4304,7 +4380,6 @@ def start_health_server(orchestrator):
         except Exception:
             return ""
 
-    # ─── HTTP handler ───────────────────────────────────────────────
     class H(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
@@ -4352,7 +4427,6 @@ def start_health_server(orchestrator):
                 },
             }
 
-        # ── POST: same logic ────────────────────────────────────────
         def do_POST(self):
             try:
                 length = _to_int(self.headers.get("Content-Length"), 0)
@@ -4390,7 +4464,6 @@ def start_health_server(orchestrator):
             self.send_header("Location", "/")
             self.end_headers()
 
-        # ── GET: same routing + full redesign below ────────────────
         def do_GET(self):
             path_only = self.path.split("?")[0]
 
@@ -4463,7 +4536,6 @@ def start_health_server(orchestrator):
                 return
 
             if path_only in ("/", "/health"):
-                # ─── SAME data extraction ──────────────────────────
                 mem = orchestrator.memory.get_or_create_state() or {}
                 session_uptime = max(0, int(time.time() - orchestrator.start_time))
                 sh, sm = session_uptime // 3600, (session_uptime % 3600) // 60
@@ -4502,7 +4574,6 @@ def start_health_server(orchestrator):
                 else:
                     cb_status = "<span class='pill pill-ok'>🟢 CB Normal</span>"
 
-                # ─── asset cards ────────────────────────────────────
                 asset_tints = {
                     "BTCUSDT": "rgba(247,147,26,.10)",
                     "ETHUSDT": "rgba(98,126,234,.10)",
@@ -4622,7 +4693,6 @@ def start_health_server(orchestrator):
                         {footer_html}
                     </div>"""
 
-                # ─── pending rows ───────────────────────────────────
                 pending_rows = ""
                 with orchestrator.pending_queue.lock:
                     for _, p in orchestrator.pending_queue.pending.items():
@@ -4647,7 +4717,6 @@ def start_health_server(orchestrator):
                         "</div></td></tr>"
                     )
 
-                # ─── active rows ────────────────────────────────────
                 active_rows = ""
                 with orchestrator.trade_lock:
                     for tid, trade in orchestrator.active_trades.items():
@@ -4704,7 +4773,6 @@ def start_health_server(orchestrator):
                         "</div></td></tr>"
                     )
 
-                # ─── observations ───────────────────────────────────
                 observations = orchestrator.db.get_recent_observations(15) or []
                 obs_rows = ""
                 for obs in observations:
@@ -4742,7 +4810,6 @@ def start_health_server(orchestrator):
                         "</div></td></tr>"
                     )
 
-                # ─── radar ──────────────────────────────────────────
                 radar = orchestrator.impulse.radar() or {}
                 radar_rows = ""
                 for a_sym in Config.ASSETS:
@@ -4772,7 +4839,6 @@ def start_health_server(orchestrator):
                 p15 = Config.IMPULSE_PARAMS[900]
                 p5 = Config.IMPULSE_PARAMS[300]
 
-                # ─── funnel ─────────────────────────────────────────
                 fun = orchestrator.db.get_rejection_funnel(24) or {}
                 gate_rows = "".join(
                     f"<tr><td class='reason-cell'>{html.escape(str(g.get('gate', '')))}</td>"
@@ -4785,7 +4851,6 @@ def start_health_server(orchestrator):
                     for r in (fun.get("reasons") or [])
                 ) or "<tr><td colspan='2' class='dim'>No data yet</td></tr>"
 
-                # ─── computed visual values ─────────────────────────
                 pnl_cls = "up" if total_pnl >= 0 else "down"
                 pnl_arrow = "▲" if total_pnl >= 0 else "▼"
                 pnl_glow_cls = "kpi-glow-up" if total_pnl >= 0 else "kpi-glow-down"
@@ -4797,7 +4862,6 @@ def start_health_server(orchestrator):
                 safe_owner = html.escape(owner_name)
                 hdr_cb_cls = "cb-tripped" if cb_tripped else ""
 
-                # ─── THE PAGE ───────────────────────────────────────
                 page = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -4826,6 +4890,12 @@ def start_health_server(orchestrator):
   --sh-md:0 8px 24px rgba(0,0,0,.35),0 1px 2px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.03);
   --sh-lg:0 20px 48px rgba(0,0,0,.5),0 8px 16px rgba(0,0,0,.4),inset 0 1px 0 rgba(255,255,255,.04);
   --ease:cubic-bezier(.4,0,.2,1);
+  /* 🎨 Footer theme (auto-injected from FOOTER_THEME) */
+  --foot-bg: {FOOTER_BG};
+  --foot-border: {FOOTER_BORDER};
+  --foot-glow: {FOOTER_GLOW};
+  --foot-topline: {FOOTER_TOPLINE};
+  --foot-blur: {FOOTER_BLUR};
 }}
 * {{ box-sizing:border-box; }}
 html, body {{ margin:0; padding:0; }}
@@ -4846,10 +4916,8 @@ body {{
 .dim {{ color:var(--dim); }}
 b {{ font-weight:700; }}
 
-/* ─── HEADER ─────────────────────────────────────── */
 .cmd-header {{
-  background:
-    linear-gradient(180deg, rgba(26,34,53,.7) 0%, rgba(15,20,32,.95) 100%);
+  background:linear-gradient(180deg, rgba(26,34,53,.7) 0%, rgba(15,20,32,.95) 100%);
   border:1px solid var(--border);
   border-radius:var(--r-lg);
   padding:var(--sp3) var(--sp5);
@@ -4954,7 +5022,6 @@ b {{ font-weight:700; }}
 .hdr-metric .ico {{ font-size:14px; }}
 .hdr-sep {{ width:1px; height:16px; background:var(--border-hi); }}
 
-/* ─── PILLS ──────────────────────────────────────── */
 .pill {{
   display:inline-flex; align-items:center; gap:4px;
   padding:4px 10px; border-radius:999px;
@@ -4968,7 +5035,6 @@ b {{ font-weight:700; }}
 .pill-extreme {{ background:var(--extreme-dim); color:var(--extreme); border-color:rgba(168,85,247,.35); }}
 .pill-muted {{ background:rgba(139,149,167,.1); color:var(--muted); border-color:rgba(139,149,167,.25); }}
 
-/* ─── KPI GRID ───────────────────────────────────── */
 .kpi-grid {{
   display:grid; grid-template-columns:repeat(auto-fit, minmax(170px, 1fr));
   gap:var(--sp3); margin-bottom:var(--sp4);
@@ -5026,7 +5092,6 @@ b {{ font-weight:700; }}
 .kpi-glow-up {{ box-shadow:var(--sh-md), inset 0 0 24px rgba(0,230,118,.06); }}
 .kpi-glow-down {{ box-shadow:var(--sh-md), inset 0 0 24px rgba(255,59,92,.06); }}
 
-/* ─── SPLIT BAR ──────────────────────────────────── */
 .split-wrap {{
   background:linear-gradient(180deg, #111827 0%, #0d1523 100%);
   border:1px solid var(--border);
@@ -5049,7 +5114,6 @@ b {{ font-weight:700; }}
 .split-win {{ background:linear-gradient(90deg,#00b359,#00e676); height:100%; transition:width .5s var(--ease); }}
 .split-loss {{ background:linear-gradient(90deg,#ff3b5c,#c81e3f); height:100%; transition:width .5s var(--ease); }}
 
-/* ─── ASSET CARDS ────────────────────────────────── */
 .cards-grid {{
   display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr));
   gap:var(--sp3); margin-bottom:var(--sp4);
@@ -5145,7 +5209,6 @@ b {{ font-weight:700; }}
   border:1px solid rgba(139,149,167,.2);
 }}
 
-/* ─── SECTIONS ───────────────────────────────────── */
 .section-title {{
   display:flex; align-items:center; gap:10px;
   margin:var(--sp5) 0 var(--sp3);
@@ -5158,7 +5221,6 @@ b {{ font-weight:700; }}
 }}
 .sub-note {{ font-size:12px; color:var(--muted); margin-bottom:var(--sp3); }}
 
-/* ─── TABLES ─────────────────────────────────────── */
 .table-wrap {{
   background:linear-gradient(180deg, #0f172a 0%, #0b1220 100%);
   border:1px solid var(--border);
@@ -5196,13 +5258,11 @@ tr.stage-tp2 td:first-child {{ box-shadow:inset 3px 0 0 var(--success); }}
 .tp-sep {{ color:var(--dim); margin:0 2px; }}
 .pnl-pct {{ font-size:10.5px; color:var(--muted); display:block; }}
 
-/* ─── EMPTY STATE ────────────────────────────────── */
 .empty-state {{ padding:32px 16px; text-align:center; }}
 .empty-ico {{ font-size:32px; margin-bottom:8px; opacity:.7; }}
 .empty-title {{ font-size:14px; font-weight:600; color:var(--text); margin-bottom:4px; }}
 .empty-sub {{ font-size:12px; color:var(--muted); }}
 
-/* ─── FORMS / BUTTONS ────────────────────────────── */
 .ctl-form {{ display:inline-flex; align-items:center; gap:5px; }}
 .tok-input {{
   width:56px; padding:4px 6px;
@@ -5241,7 +5301,6 @@ tr.stage-tp2 td:first-child {{ box-shadow:inset 3px 0 0 var(--success); }}
 .btn-warning:hover {{ box-shadow:0 0 16px rgba(255,184,0,.4); transform:translateY(-1px); }}
 .btn-warning:active {{ transform:scale(.95); }}
 
-/* ─── LINKS DOCK ─────────────────────────────────── */
 .links-dock {{
   display:flex; flex-wrap:wrap; gap:8px;
   padding:var(--sp3);
@@ -5270,24 +5329,28 @@ tr.stage-tp2 td:first-child {{ box-shadow:inset 3px 0 0 var(--success); }}
   box-shadow:0 4px 12px rgba(0,212,255,.15);
 }}
 
-/* ─── FOOTER ─────────────────────────────────────── */
+/* 🎨 FOOTER — fully theme-driven from Python FOOTER_THEME */
 .foot {{
   display:flex; justify-content:space-between; align-items:center;
   flex-wrap:wrap; gap:var(--sp3);
   padding:var(--sp4) var(--sp5);
   margin-top:var(--sp4);
   border-radius:var(--r);
-  background:linear-gradient(180deg, #101725 0%, #080c14 100%);
-  border:1px solid var(--border);
   color:var(--muted);
   font-size:12px;
   position:relative;
   overflow:hidden;
+  transition:background .3s var(--ease), border-color .3s var(--ease);
+  background:var(--foot-bg);
+  border:var(--foot-border);
+  box-shadow:var(--foot-glow);
+  backdrop-filter:var(--foot-blur);
+  -webkit-backdrop-filter:var(--foot-blur);
 }}
 .foot::before {{
   content:''; position:absolute; top:0; left:0; right:0; height:1px;
-  background:linear-gradient(90deg, transparent, var(--accent) 30%, var(--accent-2) 70%, transparent);
-  opacity:.5;
+  background:var(--foot-topline);
+  opacity:.85;
 }}
 .foot b {{ color:var(--text); }}
 .refresh-ring {{
@@ -5301,13 +5364,11 @@ tr.stage-tp2 td:first-child {{ box-shadow:inset 3px 0 0 var(--success); }}
 }}
 @keyframes spin {{ from{{transform:rotate(0)}} to{{transform:rotate(360deg)}} }}
 
-/* ─── TWO-COL ───────────────────────────────────── */
 .two-col {{
   display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr));
   gap:var(--sp3);
 }}
 
-/* ─── RESPONSIVE ─────────────────────────────────── */
 @media (max-width: 720px) {{
   body {{ padding:10px; }}
   .cmd-header {{ padding:var(--sp3); }}
