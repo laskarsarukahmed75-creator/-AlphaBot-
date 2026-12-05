@@ -753,7 +753,25 @@ class TradeDatabase:
             return result
         finally:
             cur.close()
-
+            
+    def get_closed_pnl_series(self, limit: int = 200) -> list[float]:
+        """Return chronological list of PnL values for recent closed trades."""
+        try:
+            conn = self._get_conn()
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT pnl FROM trades
+                WHERE status = 'closed' AND pnl IS NOT NULL
+                ORDER BY COALESCE(close_time, timestamp, id) ASC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            )
+            rows = cur.fetchall()
+            return [float(r["pnl"]) for r in rows if r["pnl"] is not None]
+        except Exception:
+            return []
 
 # =====================================================================
 # PERSISTENT MEMORY (With MCB + Daily/Weekly Loss CB)
