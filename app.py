@@ -4527,8 +4527,6 @@ class AIOrchestrator:
                 rr=rr, regime=regime, signal_token=token, tier=confidence, quantity=qty, runner=runner
             )
 
-            )
-
             self.asset_last_signal[asset] = time.time()
             self.signal_timestamps.append(time.time())
 
