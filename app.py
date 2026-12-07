@@ -4453,6 +4453,63 @@ class AIOrchestrator:
             asset = signal['asset']
             direction = signal['direction']
             price = signal['entry']
+
+            # --- HARD CONTROL LOCK: Reversal Alert + Same-Trend Hold Confirmation (No Greed) ---
+            existing_trade = None
+            total_open = 0
+            with self.trade_lock:
+                total_open = len(self.active_trades)
+                for t in self.active_trades.values():
+                    if t['asset'] == asset:
+                        existing_trade = dict(t)
+                        break
+
+            if existing_trade is not None:
+                open_dir = existing_trade.get('direction', '')
+                entry_p = existing_trade.get('entry', 0)
+                tp1_p = existing_trade.get('tp1', 0)
+                tp2_p = existing_trade.get('tp2', 0)
+                tp3_p = existing_trade.get('tp3', 0)
+                now_ts = time.time()
+
+                if open_dir and open_dir != direction:
+                    # Opposite signal -> Reversal Warning Alert (naya trade open nahi hoga)
+                    if not hasattr(self, "_last_reversal_alert"):
+                        self._last_reversal_alert = {}
+                    if now_ts - self._last_reversal_alert.get(asset, 0) >= 900:
+                        self._last_reversal_alert[asset] = now_ts
+                        try:
+                            self.telegram.send_message(
+                                f"⚠️ <b>REVERSAL ALERT ({asset})</b>\n"
+                                f"Active Trade: <b>{open_dir}</b> @ {entry_p:.2f}\n"
+                                f"Opposite Signal: <b>{direction}</b> @ {price:.2f} (Score: {signal.get('score', 0)})\n"
+                                f"🛑 <i>Naya trade open nahi kiya — SL aur TP1/TP2/TP3 par dhyan rakhein.</i>"
+                            )
+                        except Exception as alert_err:
+                            logger.error(f"Reversal alert error: {alert_err}")
+                elif open_dir == direction:
+                    # Same direction signal -> Hold Motivation Alert (No Greed, koi extra add nahi)
+                    if not hasattr(self, "_last_hold_alert"):
+                        self._last_hold_alert = {}
+                    if now_ts - self._last_hold_alert.get(asset, 0) >= 1800:
+                        self._last_hold_alert[asset] = now_ts
+                        try:
+                            self.telegram.send_message(
+                                f"✅ <b>TREND HOLD CONFIRMATION ({asset})</b>\n"
+                                f"Active Trade: <b>{open_dir}</b> @ {entry_p:.2f} (Current: {price:.2f})\n"
+                                f"Targets: TP1: {tp1_p:.2f} | TP2: {tp2_p:.2f} | TP3: {tp3_p:.2f}\n"
+                                f"🧘 <i>Trend abhi bhi aapke side hai — bina greed (laalach) ke apne TP plan par bane rahein. Naya trade add nahi kiya gaya.</i>"
+                            )
+                        except Exception as hold_err:
+                            logger.error(f"Hold alert error: {hold_err}")
+
+                logger.info(f"🛑 Blocked extra trade for {asset} {direction}: active {open_dir} trade running")
+                return
+
+            if total_open >= 2:
+                logger.info(f"🛑 Blocked {asset} {direction}: max 2 active trades already open")
+                return
+
             if signal.get('fast_track'):
                 sl, tp1, tp2, tp3 = signal['sl'], signal['tp1'], signal['tp2'], signal['tp3']
                 risk = abs(price - sl)
