@@ -4524,8 +4524,9 @@ class AIOrchestrator:
                 asset=asset, direction=direction, price=price, sl=sl,
                 tp1=tp1, tp2=tp2, tp3=tp3, logic=logic, news=news,
                 score=total_score, trade_id=trade_id, session=session,
-                rr=rr, regime=regime, signal_token=token, tier=confidence, quantity=qty, runner=runner,
-                risk_usd=risk_usd, risk_inr=risk_inr, size_note=size_note
+                rr=rr, regime=regime, signal_token=token, tier=confidence, quantity=qty, runner=runner
+            )
+
             )
 
             self.asset_last_signal[asset] = time.time()
