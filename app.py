@@ -4617,21 +4617,19 @@ class AIOrchestrator:
                 tp2 = trade.get('tp2', trade['tp'])
                 tp3 = trade.get('tp3', trade['tp'])
 
-                if not trade.get('tp1_hit', False):
-                    if (d == 'BUY' and price >= tp1) or (d == 'SELL' and price <= tp1):
-                        trade['tp1_hit'] = True
-                        trade['sl'] = entry
-                        self.mongo.update_trade_fields(tid, {"stop_loss": entry, "tp1_hit": True})
-                        self.db.update_trade_sqlite(tid, {"stop_loss": entry, "tp1_hit": 1})
-                        self.telegram.fire_partial_tp(tid, asset, d, "TP1 (50% Booked)", price, entry)
+            if not trade.get('tp1_hit', False):
+                if (d == 'BUY' and price >= tp1) or (d == 'SELL' and price <= tp1):
+                    trade['tp1_hit'] = True
+                    self.mongo.update_trade_fields(tid, {'tp1_hit': True})
+                    self.db.update_trade_sqlite(tid, {'tp1_hit': 1})
+                    self.telegram.fire_partial_tp(tid, asset, d, "TP1 (50% Booked)", price, trade['sl'])
 
-                if trade.get('tp1_hit', False) and not trade.get('tp2_hit', False):
-                    if (d == 'BUY' and price >= tp2) or (d == 'SELL' and price <= tp2):
-                        trade['tp2_hit'] = True
-                        trade['sl'] = tp1
-                        self.mongo.update_trade_fields(tid, {"stop_loss": tp1, "tp2_hit": True})
-                        self.db.update_trade_sqlite(tid, {"stop_loss": tp1, "tp2_hit": 1})
-                        self.telegram.fire_partial_tp(tid, asset, d, "TP2 (80% Total Booked)", price, tp1)
+            if trade.get('tp1_hit', False) and not trade.get('tp2_hit', False):
+                if (d == 'BUY' and price >= tp2) or (d == 'SELL' and price <= tp2):
+                    trade['tp2_hit'] = True
+                    self.mongo.update_trade_fields(tid, {'tp2_hit': True})
+                    self.db.update_trade_sqlite(tid, {'tp2_hit': 1})
+                    self.telegram.fire_partial_tp(tid, asset, d, "TP2 (80% Total Booked)", price, trade['sl'])
 
                 if trade.get('tp2_hit', False):
                     c5 = self.topology.get_completed(asset, 300)
