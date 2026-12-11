@@ -4617,67 +4617,42 @@ class AIOrchestrator:
                 tp2 = trade.get('tp2', trade['tp'])
                 tp3 = trade.get('tp3', trade['tp'])
 
-            if not trade.get('tp1_hit', False):
-                if (d == 'BUY' and price >= tp1) or (d == 'SELL' and price <= tp1):
-                    trade['tp1_hit'] = True
-                    self.mongo.update_trade_fields(tid, {'tp1_hit': True})
-                    self.db.update_trade_sqlite(tid, {'tp1_hit': 1})
-                    self.telegram.fire_partial_tp(tid, asset, d, "TP1 (50% Booked)", price, trade['sl'])
+                if not trade.get('tp1_hit', False):
+                    if (d == 'BUY' and price >= tp1) or (d == 'SELL' and price <= tp1):
+                        trade['tp1_hit'] = True
+                        self.mongo.update_trade_fields(tid, {'tp1_hit': True})
+                        self.db.update_trade_sqlite(tid, {'tp1_hit': 1})
+                        self.telegram.fire_partial_tp(tid, asset, d, "TP1 (50% Booked)", price, trade['sl'])
 
-            if trade.get('tp1_hit', False) and not trade.get('tp2_hit', False):
-                if (d == 'BUY' and price >= tp2) or (d == 'SELL' and price <= tp2):
-                    trade['tp2_hit'] = True
-                    self.mongo.update_trade_fields(tid, {'tp2_hit': True})
-                    self.db.update_trade_sqlite(tid, {'tp2_hit': 1})
-                    self.telegram.fire_partial_tp(tid, asset, d, "TP2 (80% Total Booked)", price, trade['sl'])
+                if trade.get('tp1_hit', False) and not trade.get('tp2_hit', False):
+                    if (d == 'BUY' and price >= tp2) or (d == 'SELL' and price <= tp2):
+                        trade['tp2_hit'] = True
+                        self.mongo.update_trade_fields(tid, {'tp2_hit': True})
+                        self.db.update_trade_sqlite(tid, {'tp2_hit': 1})
+                        self.telegram.fire_partial_tp(tid, asset, d, "TP2 (80% Total Booked)", price, trade['sl'])
 
-                if trade.get('tp2_hit', False):
-                    c5 = self.topology.get_completed(asset, 300)
-                    if len(c5) >= 2:
-                        struct_sl = min(c5[-1]['low'], c5[-2]['low']) if d == 'BUY' else max(c5[-1]['high'], c5[-2]['high'])
-                        atr_5 = self.topology.get_atr(asset, period=14, tf=300) or (entry * 0.005)
-                        if d == 'BUY':
-                            struct_sl = max(struct_sl, price - 1.5 * atr_5)
-                            if struct_sl > trade['sl']:
-                                trade['sl'] = struct_sl
-                        else:
-                            struct_sl = min(struct_sl, price + 1.5 * atr_5)
-                            if struct_sl < trade['sl']:
-                                trade['sl'] = struct_sl
-
-                if trade.get('runner'):
-                    if not trade.get('tp3_hit', False) and ((d == 'BUY' and price >= tp3) or (d == 'SELL' and price <= tp3)):
+                if trade.get('runner') and not trade.get('tp3_hit', False):
+                    if (d == 'BUY' and price >= tp3) or (d == 'SELL' and price <= tp3):
                         trade['tp3_hit'] = True
-                        self.telegram.fire_partial_tp(tid, asset, d, "TP3 Reached (Runner Trailing Tight)", price, trade['sl'])
-                    if trade.get('tp1_hit'):
-                        atr_t = self.topology.get_atr(asset, period=14, tf=900) or (entry * 0.006)
-                        mult = Config.TRAIL_ATR_MULT_TIGHT if trade.get('tp3_hit') else Config.TRAIL_ATR_MULT
-                        if d == 'BUY':
-                            trail = price - mult * atr_t
-                            if trail > trade['sl']:
-                                trade['sl'] = trail
-                        else:
-                            trail = price + mult * atr_t
-                            if trail < trade['sl']:
-                                trade['sl'] = trail
+                        self.telegram.fire_partial_tp(tid, asset, d, "TP3 Reached (Runner Active)", price, trade['sl'])
 
                 if d == 'BUY':
                     if price <= trade['sl']:
                         raw_move = price - entry
-                        reason = "TP2 Trail Hit (Profit)" if trade.get('tp2_hit') else ("TP1 Breakeven Exit (Win)" if trade.get('tp1_hit') else "Stop Loss Hit")
+                        reason = "Stop Loss Hit"
                         to_close.append((tid, price, raw_move, reason))
                     elif price >= tp3 and not trade.get('runner'):
                         to_close.append((tid, price, price - entry, "TP3 Moon Target Hit"))
                 else:
                     if price >= trade['sl']:
                         raw_move = entry - price
-                        reason = "TP2 Trail Hit (Profit)" if trade.get('tp2_hit') else ("TP1 Breakeven Exit (Win)" if trade.get('tp1_hit') else "Stop Loss Hit")
+                        reason = "Stop Loss Hit"
                         to_close.append((tid, price, raw_move, reason))
                     elif price <= tp3 and not trade.get('runner'):
                         to_close.append((tid, price, entry - price, "TP3 Moon Target Hit"))
 
-        for tid, exit_p, raw_move, reason in to_close:
-            self._close_trade(tid, exit_p, raw_move, reason)
+            for tid, exit_p, raw_move, reason in to_close:
+                self._close_trade(tid, exit_p, raw_move, reason)
 
     def _close_trade(self, tid, price, raw_move, reason=""):
         trade = self.active_trades.pop(tid, None)
