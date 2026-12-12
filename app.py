@@ -98,9 +98,19 @@ try:
 except ImportError:
     HAS_PYMONGO = False
 
+# v12: Confluence gate (HTF + X-Ray + Volume Profile + CVD + OI). Import fail ho to bot crash nahi hota.
+try:
+    from confluence_gate import ConfluenceGate, HAS_VP, HAS_INST
+    HAS_CONFLUENCE = True
+except Exception as _cg_err:
+    ConfluenceGate = None
+    HAS_CONFLUENCE, HAS_VP, HAS_INST = False, False, False
+    print(f"[WARN] confluence_gate import failed: {_cg_err}")
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("AlphaBot-v11.0-PRO")
-logger.info(f"Modules loaded | HAS_MULTI_OI={HAS_MULTI_OI} | HAS_XRAY_BRAIN={HAS_XRAY_BRAIN}")
+logger.info(f"Modules loaded | HAS_MULTI_OI={HAS_MULTI_OI} | HAS_XRAY_BRAIN={HAS_XRAY_BRAIN} | "
+            f"HAS_CONFLUENCE={HAS_CONFLUENCE} | HAS_VP={HAS_VP} | HAS_INST={HAS_INST}")
 
 class Config:
     TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
@@ -231,6 +241,33 @@ class Config:
     PENDING_OB_MAX = 2.5
 
     BACKTEST_WARMUP_BARS = 220
+
+    # ---------------- v12: Flow (CVD) / Confluence / Risk ----------------
+    BINANCE_FUTURES_WS_MARKET_URL = os.getenv("BINANCE_FUTURES_WS_MARKET_URL", "wss://fstream.binance.com/market")
+    CVD_FEED_STALE_SECONDS = float(os.getenv("CVD_FEED_STALE_SECONDS", "60"))
+    CVD_FEED_MAX_AGE_SECONDS = float(os.getenv("CVD_FEED_MAX_AGE_SECONDS", "120"))
+    CVD_REST_FALLBACK_AFTER_SECONDS = float(os.getenv("CVD_REST_FALLBACK_AFTER_SECONDS", "15"))
+    CVD_WINDOW_MINUTES = int(os.getenv("CVD_WINDOW_MINUTES", "15"))
+    CVD_DIV_MIN_PRICE_MOVE_PCT = float(os.getenv("CVD_DIV_MIN_PRICE_MOVE_PCT", "0.05"))
+    CVD_DIV_MIN_IMBALANCE = float(os.getenv("CVD_DIV_MIN_IMBALANCE", "0.03"))
+    CVD_CONFIRM_MIN_IMBALANCE = float(os.getenv("CVD_CONFIRM_MIN_IMBALANCE", "0.01"))
+    CVD_REQUIRED = os.getenv("CVD_REQUIRED", "true").lower() == "true"
+
+    CONFLUENCE_ENABLED = os.getenv("CONFLUENCE_ENABLED", "true").lower() == "true"
+    CONFLUENCE_FAIL_CLOSED = os.getenv("CONFLUENCE_FAIL_CLOSED", "true").lower() == "true"
+    CONFLUENCE_MIN_PASS = int(os.getenv("CONFLUENCE_MIN_PASS", "4"))
+    CONFLUENCE_REVERSAL_MIN_PASS = int(os.getenv("CONFLUENCE_REVERSAL_MIN_PASS", "3"))
+    HTF_MIN_EMA_SEP = float(os.getenv("HTF_MIN_EMA_SEP", "0.0005"))
+    CHOP_ADX_MIN = float(os.getenv("CHOP_ADX_MIN", "18"))
+    XRAY_MIN_CONVICTION = int(os.getenv("XRAY_MIN_CONVICTION", "40"))
+    VP_TOLERANCE = float(os.getenv("VP_TOLERANCE", "0.003"))
+    OI_MIN_CHANGE_PCT = float(os.getenv("OI_MIN_CHANGE_PCT", "0.01"))
+
+    MAX_OPEN_TRADES = int(os.getenv("MAX_OPEN_TRADES", "2"))
+    MAX_TRADES_PER_ASSET = int(os.getenv("MAX_TRADES_PER_ASSET", "1"))
+    FIXED_SL_ONLY = os.getenv("FIXED_SL_ONLY", "true").lower() == "true"
+    REVERSAL_EXIT_ENABLED = os.getenv("REVERSAL_EXIT_ENABLED", "true").lower() == "true"
+    REVERSAL_ALERT_COOLDOWN_SECONDS = int(os.getenv("REVERSAL_ALERT_COOLDOWN_SECONDS", "900"))
 
 # =====================================================================
 # DATA VALIDATION
@@ -960,6 +997,15 @@ class BinanceFuturesStream:
         self.thread = None
         self.last_ping = time.time()
         self.running_metrics = False
+        # v12: live taker-flow state (CVD = 0 fix) - WS aur REST dono isi mein bharte hain
+        self.flow_totals = {s: {"buy": 0.0, "sell": 0.0, "trades": 0} for s in self.symbols}
+        self.flow_bars = {s: deque(maxlen=720) for s in self.symbols}   # 1-minute bars (~12h)
+        self._last_agg_id = {s: None for s in self.symbols}
+        self._last_ws_agg_time = {s: 0.0 for s in self.symbols}
+        self._started_at = time.time()
+        self._last_stale_log = 0.0
+        self._last_forced_reconnect = 0.0
+        self._rest_applied = 0
 
     def _sleep_interruptible(self, total_seconds: float, check_metrics: bool = False):
         deadline = time.monotonic() + max(0.0, float(total_seconds))
@@ -999,6 +1045,7 @@ class BinanceFuturesStream:
         threading.Thread(target=self._fetch_oi_loop, daemon=True).start()
         threading.Thread(target=self._fetch_metrics_loop, daemon=True).start()
         threading.Thread(target=self._cvd_persist_loop, daemon=True).start()
+        threading.Thread(target=self._rest_agg_fallback_loop, daemon=True).start()
 
     def stop(self):
         self.running = False
@@ -1012,6 +1059,143 @@ class BinanceFuturesStream:
             self.session.close()
         except Exception:
             pass
+
+    # ---------------- v12: LIVE TAKER FLOW (CVD FIX) ----------------
+    def _apply_agg_trade(self, sym_l, price, qty, is_buyer_maker, ts_ms=None, agg_id=None, source="ws") -> bool:
+        """WS aur REST dono yahin se CVD update karte hain.
+        Binance aggTrade: m=True => buyer maker => aggressor SELL (taker sell); m=False => taker BUY.
+        delta = taker_buy_vol - taker_sell_vol. Har trade (tick) par cumulative CVD + 1-minute bar update."""
+        if sym_l not in self.data["cvd"] or qty <= 0.0:
+            return False
+        now = time.time()
+        ts = (float(ts_ms) / 1000.0) if ts_ms else now
+        buy = 0.0 if is_buyer_maker else qty
+        sell = qty if is_buyer_maker else 0.0
+        with self.lock:
+            if agg_id is not None:
+                try:
+                    aid = int(agg_id)
+                except (TypeError, ValueError):
+                    aid = None
+                if aid is not None:
+                    last_id = self._last_agg_id.get(sym_l)
+                    if last_id is not None and aid <= last_id:
+                        return False          # duplicate (WS + REST overlap)
+                    self._last_agg_id[sym_l] = aid
+            self.data["cvd"][sym_l] = self._safe_float(self.data["cvd"].get(sym_l), 0.0) + (buy - sell)
+            if price > 0.0:
+                self.data["last_trade"][sym_l] = price
+            self._last_agg_trade_time[sym_l] = now
+            if source == "ws":
+                self._last_ws_agg_time[sym_l] = now
+            tot = self.flow_totals[sym_l]
+            tot["buy"] += buy
+            tot["sell"] += sell
+            tot["trades"] += 1
+            minute = int(ts // 60) * 60
+            bars = self.flow_bars[sym_l]
+            if not bars or minute > bars[-1]["t"]:
+                bars.append({"t": minute, "buy": 0.0, "sell": 0.0, "o": price, "h": price, "l": price, "c": price})
+            bar = bars[-1]
+            bar["buy"] += buy
+            bar["sell"] += sell
+            if price > 0.0:
+                bar["c"] = price
+                bar["h"] = max(bar["h"], price)
+                bar["l"] = min(bar["l"], price)
+        return True
+
+    def get_flow_window(self, symbol, minutes: int = 15) -> dict:
+        """Pichhle N minute ka taker buy/sell, delta, imbalance (-1..+1) aur futures price change %."""
+        sym = str(symbol).lower()
+        cutoff = (int(time.time() // 60) * 60) - (max(1, int(minutes)) - 1) * 60
+        with self.lock:
+            bars = [dict(b) for b in self.flow_bars.get(sym, []) if b["t"] >= cutoff]
+        buy = sum(b["buy"] for b in bars)
+        sell = sum(b["sell"] for b in bars)
+        total = buy + sell
+        p0 = bars[0]["o"] if bars else 0.0
+        p1 = bars[-1]["c"] if bars else 0.0
+        chg = ((p1 - p0) / p0 * 100.0) if p0 > 0 else 0.0
+        return {"buy": buy, "sell": sell, "delta": buy - sell, "total": total,
+                "imbalance": ((buy - sell) / total) if total > 0 else 0.0,
+                "price_start": p0, "price_end": p1, "price_chg_pct": chg, "bars": len(bars)}
+
+    def get_cvd_divergence(self, symbol, minutes: int = 15,
+                           min_price_move_pct: float = 0.05, min_imbalance: float = 0.03) -> str:
+        """Price UP + CVD DOWN = BEARISH_TRAP | Price DOWN + CVD UP = BULLISH_ABSORPTION | warna NONE."""
+        w = self.get_flow_window(symbol, minutes)
+        if w["bars"] < 3 or w["total"] <= 0.0:
+            return "NONE"
+        if w["price_chg_pct"] >= min_price_move_pct and w["imbalance"] <= -min_imbalance:
+            return "BEARISH_TRAP"
+        if w["price_chg_pct"] <= -min_price_move_pct and w["imbalance"] >= min_imbalance:
+            return "BULLISH_ABSORPTION"
+        return "NONE"
+
+    def cvd_feed_age(self, symbol) -> float:
+        """Last real aggTrade (WS ya REST) ko kitne second hue. Kabhi nahi aaya to inf."""
+        t = self._last_agg_trade_time.get(str(symbol).lower(), 0.0)
+        return (time.time() - t) if t > 0 else float("inf")
+
+    def _aggtrade_watchdog(self):
+        """Ping/pong zinda hote hue bhi aggTrade band ho sakta hai (Binance /market migration) - alag se pakdo."""
+        now = time.time()
+        if now - self._started_at < Config.CVD_FEED_STALE_SECONDS:
+            return
+        stale = [s for s in self.symbols if (now - self._last_ws_agg_time.get(s, 0.0)) > Config.CVD_FEED_STALE_SECONDS]
+        if not stale:
+            return
+        if now - self._last_stale_log > 300:
+            self._last_stale_log = now
+            logger.error(f"🚨 Futures aggTrade silent >{int(Config.CVD_FEED_STALE_SECONDS)}s for {stale} | "
+                         f"WS base={Config.BINANCE_FUTURES_WS_MARKET_URL} | REST fallback applied={self._rest_applied}")
+        if len(stale) == len(self.symbols) and now - self._last_forced_reconnect > 120:
+            self._last_forced_reconnect = now
+            if self.ws:
+                try:
+                    self.ws.close()
+                except Exception:
+                    pass
+
+    def _rest_agg_fallback_loop(self):
+        """WS aggTrade chup ho jaye to REST /fapi/v1/aggTrades se wahi taker flow (m flag ke saath) bharo."""
+        while self.running:
+            self._sleep_interruptible(3.0)
+            if not self.running:
+                break
+            for sym in self.symbols:
+                try:
+                    now = time.time()
+                    if now - self._last_ws_agg_time.get(sym, 0.0) < Config.CVD_REST_FALLBACK_AFTER_SECONDS:
+                        continue
+                    for _page in range(3):
+                        params = {"symbol": sym.upper(), "limit": 1000}
+                        with self.lock:
+                            last_id = self._last_agg_id.get(sym)
+                        if last_id is not None:
+                            params["fromId"] = last_id + 1
+                        r = self.session.get("https://fapi.binance.com/fapi/v1/aggTrades", params=params, timeout=5)
+                        if r.status_code != 200:
+                            logger.debug(f"REST aggTrades {sym} HTTP {r.status_code}")
+                            break
+                        rows = r.json()
+                        if not isinstance(rows, list) or not rows:
+                            break
+                        applied = 0
+                        for t in rows:
+                            ts = t.get("T")
+                            if last_id is None and ts and (now - float(ts) / 1000.0) > 60.0:
+                                continue      # pehli baar: purani history mat bharo
+                            if self._apply_agg_trade(sym, self._safe_float(t.get("p"), 0.0),
+                                                     self._safe_float(t.get("q"), 0.0), bool(t.get("m", False)),
+                                                     ts, t.get("a"), "rest"):
+                                applied += 1
+                        self._rest_applied += applied
+                        if len(rows) < 1000:
+                            break
+                except Exception as e:
+                    logger.debug(f"REST agg fallback error {sym}: {e}")
 
     def record_spot_delta(self, symbol: str, price: float, delta_vol: float):
         """Real spot price movement & volume fallback when futures aggTrade is quiet."""
@@ -1140,7 +1324,9 @@ class BinanceFuturesStream:
                 streams = []
                 for s in self.symbols:
                     streams.extend([f"{s}@aggTrade", f"{s}@forceOrder"])
-                ws_url = f"wss://fstream.binance.com/stream?streams={'/'.join(streams)}"
+                # v12 FIX: Binance legacy /stream URL ab aggTrade/forceOrder push nahi karta (2026-04-23 ke baad).
+                # Market streams ke liye /market/stream use karna zaroori hai.
+                ws_url = f"{Config.BINANCE_FUTURES_WS_MARKET_URL}/stream?streams={'/'.join(streams)}"
                 self.ws = websocket.WebSocketApp(
                     ws_url,
                     on_open=self._on_open,
@@ -1151,6 +1337,8 @@ class BinanceFuturesStream:
                     on_pong=self._on_pong,
                 )
                 self.ws.run_forever(ping_interval=20, ping_timeout=10)
+                # v12: run_forever clean return par bhi backoff (pehle tight reconnect loop banta tha)
+                self._sleep_interruptible(min(30.0, 2.0 ** min(max(self.reconnect_count, 1), 5)))
             except Exception as e:
                 logger.error(f"Futures WS Loop Error: {e}")
                 self.reconnect_count += 1
@@ -1191,12 +1379,8 @@ class BinanceFuturesStream:
                     qty = self._safe_float(data.get("q"), 0.0)
                     is_buyer_maker = bool(data.get("m", False))
                     sym_l = str(symbol).lower()
-                    delta = -qty if is_buyer_maker else qty
-                    with self.lock:
-                        self.data["cvd"][sym_l] = self._safe_float(self.data["cvd"].get(sym_l), 0.0) + delta
-                        if price > 0.0:
-                            self.data["last_trade"][sym_l] = price
-                        self._last_agg_trade_time[sym_l] = now
+                    # v12: single entry point - cumulative CVD + per-minute taker buy/sell bars
+                    self._apply_agg_trade(sym_l, price, qty, is_buyer_maker, data.get("T"), data.get("a"), "ws")
         except Exception as e:
             logger.debug(f"Futures WS message parse error: {e}")
 
@@ -1232,6 +1416,10 @@ class BinanceFuturesStream:
                         pass
                 with self.lock:
                     self.reconnect_count += 1
+            try:
+                self._aggtrade_watchdog()
+            except Exception as e:
+                logger.debug(f"aggTrade watchdog error: {e}")
 
     def get_open_interest(self, symbol):
         with self.lock:
@@ -3108,8 +3296,16 @@ class ActiveTradeLifecycle:
 
                     if self.orch.absorption_meter.get_strong_opposite(asset, trade['direction']):
                         raw = (current_price - trade['entry']) if trade['direction'] == 'BUY' else (trade['entry'] - current_price)
-                        to_close.append((tid, current_price, raw, "Reversal-Absorption"))
-                        continue
+                        if Config.REVERSAL_EXIT_ENABLED:
+                            # v12: profit mein = close, loss mein = fixed SL chalne do + sirf warning
+                            in_profit, _raw, _est = self.orch._trade_net_profit(trade, current_price)
+                            if in_profit:
+                                to_close.append((tid, current_price, raw, "Reversal-Absorption (Profit Exit)"))
+                                continue
+                            self.orch._reversal_warn(trade, current_price, "Absorption")
+                        else:
+                            to_close.append((tid, current_price, raw, "Reversal-Absorption"))
+                            continue
 
                     if health < Config.HEALTH_EMERGENCY_THRESHOLD and not trade.get('tp1_hit'):
                         raw = (current_price - trade['entry']) if trade['direction'] == 'BUY' else (trade['entry'] - current_price)
@@ -3797,16 +3993,18 @@ class ImpulseBacktester:
             t["tp1_hit"] = True
             t["realized_r"] += 0.5 * Config.TP1_RR
             t["remaining"] -= 0.5
-            t["sl"] = t["entry"]
+            if not Config.FIXED_SL_ONLY:      # v12: live bot ki tarah initial SL fixed
+                t["sl"] = t["entry"]
         if t["tp1_hit"] and not t["tp2_hit"] and ((d == "BUY" and bar["high"] >= t["tp2"]) or (d == "SELL" and bar["low"] <= t["tp2"])):
             t["tp2_hit"] = True
             t["realized_r"] += 0.3 * Config.TP2_RR
             t["remaining"] -= 0.3
-            t["sl"] = t["tp1"]
+            if not Config.FIXED_SL_ONLY:
+                t["sl"] = t["tp1"]
         if t["tp2_hit"] and not t["tp3_hit"] and ((d == "BUY" and bar["high"] >= t["tp3"]) or (d == "SELL" and bar["low"] <= t["tp3"])):
             t["tp3_hit"] = True
         # 3) runner trail
-        if t["tp1_hit"] and atr > 0:
+        if t["tp1_hit"] and atr > 0 and not Config.FIXED_SL_ONLY:
             t["trail_ref"] = max(t["trail_ref"], bar["high"]) if d == "BUY" else min(t["trail_ref"], bar["low"])
             mult = Config.TRAIL_ATR_MULT_TIGHT if t["tp3_hit"] else Config.TRAIL_ATR_MULT
             trail = t["trail_ref"] - sign * mult * atr
@@ -3910,6 +4108,23 @@ class AIOrchestrator:
         self.telegram = TelegramPipeline(orch=self)
         if getattr(self.signal_engine, "xray_brain", None) is not None:
             self.signal_engine.xray_brain.telegram = self.telegram
+
+        # v12: Confluence gate + reversal state (safe: fail ho to log hota hai, crash nahi)
+        self.confluence = None
+        self._last_reversal_warn = {}
+        if HAS_CONFLUENCE and Config.CONFLUENCE_ENABLED:
+            try:
+                self.confluence = ConfluenceGate(
+                    topology=self.topology,
+                    futures_stream=self.futures_stream,
+                    xray=getattr(getattr(self.signal_engine, "xray_brain", None), "xray", None),
+                    multi_oi=getattr(self.signal_engine, "multi_oi", None),
+                    cfg=Config,
+                )
+                logger.info(f"✅ ConfluenceGate ready (min {Config.CONFLUENCE_MIN_PASS}/5, CVD+HTF mandatory)")
+            except Exception as e:
+                logger.error(f"ConfluenceGate init error: {e}", exc_info=True)
+                self.confluence = None
 
         self.active_trades = {}
         self.trade_lock = threading.Lock()
@@ -4124,6 +4339,8 @@ class AIOrchestrator:
             self._run_fast_track(asset, price)
             with self.trade_lock:
                 has_open_trade = any(t['asset'] == asset for t in self.active_trades.values())
+            if has_open_trade:
+                self._reversal_scan(asset, price)   # v12: profit mein = auto exit, loss mein = sirf warning
 
         if self.topology.candle_just_closed[900].get(asset, False):
             self._update_indicators(asset, price)
@@ -4220,6 +4437,20 @@ class AIOrchestrator:
                                      status="REJECTED", direction=direction)
                 self.memory.update_state({"rejected_signals_count": 1})
                 return
+
+            gate_ok, gate_reason, gate_name, conf_res = self._entry_gates_v12(asset, direction, price)
+            if not gate_ok:
+                self.db.log_rejected(asset, price, score, gate_reason,
+                                     self.asset_state[asset]["volatility"],
+                                     breakdown.get("Regime", "V10_INST"),
+                                     gate_name, score_breakdown=json.dumps(breakdown),
+                                     status="REJECTED", direction=direction)
+                self.memory.update_state({"rejected_signals_count": 1})
+                logger.info(f"🧱 {gate_name} blocked [{asset}] {direction}: {gate_reason}")
+                return
+            if conf_res:
+                breakdown["Confluence"] = conf_res.get("summary", "")
+                reason = f"{reason} | {conf_res.get('summary', '')}"
 
             atr = self.topology.get_atr(asset, period=14, tf=900) or (price * 0.008)
             sl, tp1, tp2, tp3, risk, rr = self.dynamic_sl.calculate(asset, direction, price, atr)
@@ -4321,6 +4552,126 @@ class AIOrchestrator:
         except Exception as e:
             logger.error(f"Fast reject log error: {e}")
 
+    # ---------------- v12: capacity + confluence gate / reversal logic ----------------
+    def _entry_gates_v12(self, asset, direction, price):
+        """(ok, reason, gate_name, details). Pehle capacity (1/coin, max 2 total), phir confluence."""
+        with self.trade_lock:
+            total_open = len(self.active_trades)
+            asset_open = sum(1 for t in self.active_trades.values() if t['asset'] == asset)
+        if asset_open >= Config.MAX_TRADES_PER_ASSET:
+            return False, f"Max {Config.MAX_TRADES_PER_ASSET} open trade per coin ({asset})", "MaxPerAsset", {}
+        if total_open >= Config.MAX_OPEN_TRADES:
+            return False, f"Max {Config.MAX_OPEN_TRADES} concurrent trades open", "MaxOpenTrades", {}
+        if not Config.CONFLUENCE_ENABLED:
+            return True, "confluence disabled", "Confluence", {}
+        if self.confluence is None:
+            return (not Config.CONFLUENCE_FAIL_CLOSED), "Confluence gate unavailable", "Confluence", {}
+        try:
+            res = self.confluence.check(asset, direction, price, mode="entry")
+            return bool(res.get("ok")), res.get("reason", ""), "Confluence", res
+        except Exception as e:
+            logger.error(f"Confluence gate error [{asset}]: {e}", exc_info=True)
+            return (not Config.CONFLUENCE_FAIL_CLOSED), f"Confluence error: {e}", "Confluence", {}
+
+    def _trade_net_profit(self, trade, price):
+        """(in_profit, raw_move, est_net_move). _close_trade ke weighting (TP1 50% / TP2 30%) ke hisaab se."""
+        d = trade.get('direction', 'BUY')
+        entry = float(trade.get('entry', 0) or 0)
+        raw = (price - entry) if d == 'BUY' else (entry - price)
+        m1 = abs(float(trade.get('tp1', entry)) - entry)
+        m2 = abs(float(trade.get('tp2', entry)) - entry)
+        if trade.get('tp2_hit'):
+            est = 0.50 * m1 + 0.30 * m2 + 0.20 * raw
+        elif trade.get('tp1_hit'):
+            est = 0.50 * m1 + 0.50 * raw
+        else:
+            est = raw
+        est -= entry * Config.SLIPPAGE_PCT
+        return est > 0.0, raw, est
+
+    def _reversal_warn(self, trade, price, source, summary=""):
+        """Loss mein chal rahe trade par opposite confirm: SL chalne do, sirf Telegram warning (rate-limited)."""
+        tid = trade.get('id')
+        now = time.time()
+        if now - self._last_reversal_warn.get(tid, 0.0) < Config.REVERSAL_ALERT_COOLDOWN_SECONDS:
+            return
+        self._last_reversal_warn[tid] = now
+        d = trade.get('direction', 'BUY')
+        entry = float(trade.get('entry', 0) or 0)
+        opp = "SELL" if d == "BUY" else "BUY"
+        _, raw, _est = self._trade_net_profit(trade, price)
+        pct = (raw / entry * 100.0) if entry else 0.0
+        try:
+            self.telegram.send_message(
+                f"⚠️ <b>REVERSAL WARNING ({trade.get('asset', '')})</b>\n"
+                f"Open: <b>{d}</b> @ {entry:.2f} | Now {price:.2f} ({pct:+.2f}%)\n"
+                f"Opposite <b>{opp}</b> confirm: {html.escape(str(source))} {html.escape(str(summary))}\n"
+                f"🛡️ Trade loss mein hai - <b>fixed SL {float(trade.get('sl', 0)):.2f}</b> chalega, market close nahi kiya."
+            )
+        except Exception as e:
+            logger.error(f"Reversal warn error: {e}")
+
+    def _opposite_signal_source(self, asset, d):
+        opp = "SELL" if d == "BUY" else "BUY"
+        try:
+            if self.absorption_meter.get_strong_opposite(asset, d):
+                return "Absorption"
+        except Exception:
+            pass
+        try:
+            with self.impulse.lock:
+                imp = self.impulse.active.get(asset)
+                if (imp and imp.get("direction") == opp and imp.get("stage") != "FIRED"
+                        and float(imp.get("strength", 0)) >= Config.IMPULSE_MIN_STRENGTH):
+                    return f"Impulse({imp.get('kind')},{int(float(imp.get('strength', 0)))})"
+        except Exception:
+            pass
+        return ""
+
+    def _reversal_scan(self, asset, price):
+        """Open trade ke khilaf CONFIRMED opposite signal (source + confluence):
+           profit mein (ya TP1 hit + net +ve) = market par close + Telegram; loss mein = fixed SL + sirf warning."""
+        if not Config.REVERSAL_EXIT_ENABLED:
+            return
+        try:
+            with self.trade_lock:
+                trade = next((dict(t) for t in self.active_trades.values() if t['asset'] == asset), None)
+            if not trade:
+                return
+            d = trade['direction']
+            opp = "SELL" if d == "BUY" else "BUY"
+            source = self._opposite_signal_source(asset, d)
+            conf_ok, summary, inst_rev = True, "", False
+            if self.confluence is not None:
+                res = self.confluence.check(asset, opp, price, mode="reversal")
+                conf_ok = bool(res.get("ok"))
+                summary = res.get("summary", "")
+                inst_rev = bool(res.get("inst_reversal"))
+            if not source and not inst_rev:
+                return
+            if not conf_ok:
+                return
+            if not source:
+                source = "Institutional"
+            in_profit, raw, _est = self._trade_net_profit(trade, price)
+            if in_profit:
+                try:
+                    self.telegram.send_message(
+                        f"🔁 <b>REVERSAL PROFIT EXIT ({asset})</b>\n"
+                        f"Open <b>{d}</b> @ {trade['entry']:.2f} -> market close @ {price:.2f}\n"
+                        f"Opposite <b>{opp}</b> confirmed: {html.escape(source)} {html.escape(summary)}\n"
+                        f"💰 Profit book kiya (reversal se pehle)."
+                    )
+                except Exception as e:
+                    logger.error(f"Reversal exit alert error: {e}")
+                with self.trade_lock:
+                    if trade['id'] in self.active_trades:
+                        self._close_trade(trade['id'], price, raw, f"Reversal-ProfitExit ({source})")
+            else:
+                self._reversal_warn(trade, price, source, summary)
+        except Exception as e:
+            logger.error(f"Reversal scan error [{asset}]: {e}", exc_info=True)
+
     def _run_fast_track(self, asset, price):
         """5m candle close par Impulse scan -> entry decision -> gates -> signal (5m queue bypass)."""
         if not Config.FAST_TRACK_ENABLED:
@@ -4363,6 +4714,12 @@ class AIOrchestrator:
                                        "Cooldown", strength)
                 return
 
+            gate_ok, gate_reason, gate_name, conf_res = self._entry_gates_v12(asset, direction, price)
+            if not gate_ok:
+                self._log_fast_reject(asset, price, direction, gate_reason, gate_name, strength,
+                                      extra={"confluence": conf_res.get("summary", "")} if conf_res else None)
+                return
+
             corr_ok, corr_reason = self._correlation_shield_ok(asset, direction)
             if not corr_ok:
                 self._log_fast_reject(asset, price, direction, corr_reason, "CorrelationShield", strength)
@@ -4398,6 +4755,9 @@ class AIOrchestrator:
             breakdown = {"Regime": "IMPULSE", "Kind": dec["kind"], "Mode": dec["mode"],
                          "Strength": score, "HTFBias": dec["bias"], "CounterTrend": dec["counter"],
                          "Total": score, "Direction": direction}
+            if conf_res:
+                breakdown["Confluence"] = conf_res.get("summary", "")
+                logic = f"{logic} | {conf_res.get('summary', '')}"
             signal = {
                 'asset': asset, 'direction': direction, 'entry': price,
                 'sl': dec['sl'], 'tp1': dec['tp1'], 'tp2': dec['tp2'], 'tp3': dec['tp3'],
@@ -4506,8 +4866,8 @@ class AIOrchestrator:
                 logger.info(f"🛑 Blocked extra trade for {asset} {direction}: active {open_dir} trade running")
                 return
 
-            if total_open >= 2:
-                logger.info(f"🛑 Blocked {asset} {direction}: max 2 active trades already open")
+            if total_open >= Config.MAX_OPEN_TRADES:
+                logger.info(f"🛑 Blocked {asset} {direction}: max {Config.MAX_OPEN_TRADES} active trades already open")
                 return
 
             if signal.get('fast_track'):
@@ -4793,7 +5153,8 @@ class AIOrchestrator:
             "<b>AlphaBot v11.0 PRO Online</b>\n"
             "✅ Backtest + Position Sizing + Daily/Weekly CB Active\n"
             "✅ OI 4-Quadrant + Funding + TP1/TP2/TP3 Scale-Out Active\n"
-            "⚡ Impulse Fast-Track + Runner Trailing + Impulse Radar Active"
+            "⚡ Impulse Fast-Track + Runner Trailing + Impulse Radar Active\n"
+            "🧱 v12: Confluence Gate (HTF+XRay+VP+CVD+OI) + Live CVD + Reversal Profit-Exit Active"
         )
         last_news = 0
         while True:
