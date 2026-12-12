@@ -5464,8 +5464,34 @@ def start_health_server(orchestrator):
                 return
 
             if path_only == "/api/state":
-                self._json(self._api_state())
-                return
+               self._json(self._api_state())
+               return
+
+            if path_only == "/api/reset-pnl":
+               now = int(time.time())
+               bal = float(Config.ACCOUNT_BALANCE_USD)
+               orchestrator.memory.update_state({
+                   "total_pnl": 0.0,
+                   "total_wins": 0,
+                   "total_losses": 0,
+                   "total_trades_closed": 0,
+                   "consecutive_losses": 0,
+                   "wcb_until_ts": 0,
+                   "daily_cb_until_ts": 0,
+                   "weekly_cb_until_ts": 0,
+                   "daily_start_balance": bal,
+                   "weekly_start_balance": bal,
+                   "daily_reset_ts": now,
+                   "weekly_reset_ts": now,
+               }, absolute_keys={
+                   "total_pnl", "total_wins", "total_losses", "total_trades_closed",
+                   "consecutive_losses", "wcb_until_ts", "daily_cb_until_ts",
+                   "weekly_cb_until_ts", "daily_start_balance", "weekly_start_balance",
+                   "daily_reset_ts", "weekly_reset_ts"
+               })
+               orchestrator.sizing_engine.invalidate_cache()
+               self._json({"ok": True, "msg": "PnL & Weekly Loss Budget reset to 0.00", "balance": bal})
+               return
 
             if path_only == "/api/diagnostics":
                 self._json({
