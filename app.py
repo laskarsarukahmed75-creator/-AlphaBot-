@@ -101,6 +101,15 @@ except ImportError:
 # v13: Smart SL Brain - saara SL/TP yahin se (purana DynamicStopLoss / build_trade hata diya)
 from smart_sl import SmartSLBrain
 
+# v14: Trade Autopsy (sirf observe karta hai; import fail ho to bot chalta rahega)
+try:
+    from trade_autopsy import TradeAutopsy, parse_sl_from_logic
+    HAS_AUTOPSY = True
+except Exception as _ta_err:
+    TradeAutopsy, parse_sl_from_logic = None, None
+    HAS_AUTOPSY = False
+    print(f"[WARN] trade_autopsy import failed: {_ta_err}")
+
 # v12: Confluence gate (HTF + X-Ray + Volume Profile + CVD + OI). Import fail ho to bot crash nahi hota.
 try:
     from confluence_gate import ConfluenceGate, HAS_VP, HAS_INST
@@ -270,6 +279,14 @@ class Config:
     TP1_PCT = float(os.getenv("TP1_PCT", "1.00"))
     TP2_PCT = float(os.getenv("TP2_PCT", "1.50"))
     TP3_PCT = float(os.getenv("TP3_PCT", "3.00"))
+
+    # ---------------- v14: Trade Autopsy (trade_autopsy.py) ----------------
+    AUTOPSY_ENABLED = os.getenv("AUTOPSY_ENABLED", "true").lower() == "true"
+    AUTOPSY_DB_PATH = os.getenv("AUTOPSY_DB_PATH", "trade_autopsy.db")
+    AUTOPSY_POST_WINDOW_SEC = int(os.getenv("AUTOPSY_POST_WINDOW_SEC", "7200"))
+    AUTOPSY_MIN_SAMPLE = int(os.getenv("AUTOPSY_MIN_SAMPLE", "10"))
+    AUTOPSY_GAVE_BACK_R = float(os.getenv("AUTOPSY_GAVE_BACK_R", "0.75"))
+    AUTOPSY_NO_FOLLOW_R = float(os.getenv("AUTOPSY_NO_FOLLOW_R", "0.25"))
 
 # =====================================================================
 # DATA VALIDATION
@@ -4070,6 +4087,16 @@ class AIOrchestrator:
                 logger.error(f"ConfluenceGate init error: {e}", exc_info=True)
                 self.confluence = None
 
+        # v14: Trade Autopsy (MFE/MAE + diagnosis). Fail ho to bot bina autopsy ke chalta hai.
+        self.autopsy = None
+        if HAS_AUTOPSY and Config.AUTOPSY_ENABLED:
+            try:
+                self.autopsy = TradeAutopsy(db_path=Config.AUTOPSY_DB_PATH,
+                                            mongo_db=getattr(self.mongo, "db", None), cfg=Config)
+            except Exception as e:
+                logger.error(f"TradeAutopsy init error: {e}", exc_info=True)
+                self.autopsy = None
+
         self.active_trades = {}
         self.trade_lock = threading.Lock()
         self.price_queue = queue.Queue(maxsize=2000)
@@ -4151,6 +4178,8 @@ class AIOrchestrator:
                     'risk_usd': float(t.get('risk_usd', 0) or 0),
                     'runner': bool(t.get('runner', False))
                 }
+                if self.autopsy is not None:
+                    self.autopsy.register_restored(self.active_trades[tid])
         timestamps = self.db.get_recent_signal_timestamps(86400)
         self.signal_timestamps = deque(timestamps[-100:], maxlen=100)
         logger.info(f"Restored {len(self.active_trades)} open trades, {len(timestamps)} recent signals")
@@ -4251,6 +4280,7 @@ class AIOrchestrator:
     def _handle_price_tick(self, asset, price, volume):
         self.asset_state[asset]["price"] = price
         self.topology.process_tick(asset, price, volume)
+        self._autopsy_feed(asset, price)          # v14: MFE/MAE tracking (SL wale tick se pehle)
         self._update_active_trades(asset, price)
 
         if self.topology.candle_just_closed[60].get(asset, False) or self.topology.candle_just_closed[300].get(asset, False):
@@ -4505,6 +4535,54 @@ class AIOrchestrator:
             self.memory.update_state({"rejected_signals_count": 1})
         except Exception as e:
             logger.error(f"Fast reject log error: {e}")
+
+    # ---------------- v14: Trade Autopsy hooks (sirf observe; trade ko kabhi nahi rokte) ----------------
+    def _autopsy_feed(self, asset, price):
+        if self.autopsy is not None:
+            self.autopsy.feed_price(asset, price)
+
+    def _autopsy_open(self, trade_id, signal, price, sl, tp1, tp2, tp3, qty, risk_usd, runner):
+        if self.autopsy is None:
+            return
+        try:
+            asset = signal.get('asset', '')
+            sl_pct, anchor_kind = parse_sl_from_logic(signal.get('logic', ''))
+            conf = {}
+            if self.confluence is not None:
+                last = self.confluence.last(asset, "entry")
+                if last:
+                    conf = {"summary": last.get("summary", ""), "ok": last.get("ok"),
+                            "age_sec": int(time.time() - last.get("ts", time.time())),
+                            "checks": {k: {"ok": v.get("ok"), "detail": str(v.get("detail", ""))[:160]}
+                                       for k, v in (last.get("checks") or {}).items()}}
+            flow = {}
+            try:
+                sym = asset.lower()
+                w = self.futures_stream.get_flow_window(sym, Config.CVD_WINDOW_MINUTES)
+                flow = {"imbalance_pct": round(w["imbalance"] * 100.0, 2), "delta": round(w["delta"], 3),
+                        "price_chg_pct": round(w["price_chg_pct"], 3),
+                        "cvd_div": self.futures_stream.get_cvd_divergence(sym, Config.CVD_WINDOW_MINUTES)}
+            except Exception:
+                pass
+            ctx = {
+                "source": "FAST" if signal.get('fast_track') else "15M",
+                "regime": signal.get('regime', ''), "session": signal.get('session', ''),
+                "score": signal.get('score', 0), "confidence": signal.get('confidence', ''),
+                "htf_trend": signal.get('htf_trend', ''), "signal_type": signal.get('signal_type', ''),
+                "sl_pct": sl_pct, "anchor_kind": anchor_kind, "runner": bool(runner),
+                "volatility": signal.get('volatility', ''), "confluence": conf, "flow": flow,
+            }
+            trade = {"id": trade_id, "asset": asset, "direction": signal.get('direction', 'BUY'),
+                     "entry": price, "sl": sl, "tp1": tp1, "tp2": tp2, "tp3": tp3,
+                     "entry_time": int(time.time()), "quantity": qty, "risk_usd": risk_usd,
+                     "regime": signal.get('regime', '')}
+            self.autopsy.on_open(trade, ctx)
+        except Exception as e:
+            logger.error(f"Autopsy open hook error: {e}", exc_info=True)
+
+    def _autopsy_close(self, tid, trade, price, pnl, reason):
+        if self.autopsy is not None:
+            self.autopsy.on_close(tid, price, pnl, reason, trade=trade)
 
     # ---------------- v12: capacity + confluence gate / reversal logic ----------------
     def _entry_gates_v12(self, asset, direction, price):
@@ -4919,6 +4997,7 @@ class AIOrchestrator:
                     'quantity': qty, 'risk_usd': risk_usd,
                     'runner': runner, 'tp3_hit': False
                 }
+            self._autopsy_open(trade_id, signal, price, sl, tp1, tp2, tp3, qty, risk_usd, runner)
 
             self.memory.update_state({"accepted_signals_count": 1})
             logger.info(f"🚀 FINAL V10 SIGNAL FIRED: {asset} {direction} @ {price:.2f} | TP1:{tp1:.2f} TP2:{tp2:.2f} TP3:{tp3:.2f}")
@@ -5010,6 +5089,7 @@ class AIOrchestrator:
 
         self.db.close_trade(tid, price, pnl, reason)
         self.mongo.close_trade_mongo(tid, price, pnl, reason)
+        self._autopsy_close(tid, trade, price, pnl, reason)
         self.telegram.fire_trade_close(tid, asset, entry, price, pnl, reason, entry_time)
         logger.info(f"🏁 Trade #{tid} ({asset}) closed @ {price:.2f} | Qty: {qty} | PnL: {pnl:+.2f} | Reason: {reason}")
 
@@ -5436,6 +5516,24 @@ def start_health_server(orchestrator):
                 })
                 return
 
+            if path_only in ("/api/autopsy", "/autopsy.csv"):
+                if orchestrator.autopsy is None:
+                    self._json({"enabled": False, "note": "Trade Autopsy band hai (AUTOPSY_ENABLED / trade_autopsy.py)"}, 404)
+                    return
+                _q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                _days = _to_float((_q.get("days") or ["0"])[0], 0.0) or None   # 0 / khaali = saara data
+                if path_only == "/api/autopsy":
+                    self._json(orchestrator.autopsy.summary(_days))
+                else:
+                    body = orchestrator.autopsy.export_csv(_days).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/csv; charset=utf-8")
+                    self.send_header("Content-Disposition", "attachment; filename=trade_autopsy.csv")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                return
+
             if path_only in ("/backtest", "/backtest/result"):
                 q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 if Config.DASHBOARD_TOKEN and not _token_ok(q.get("token", [""])[0]):
@@ -5505,6 +5603,12 @@ def start_health_server(orchestrator):
                     gross_loss = abs(_to_float(_pm.get("gross_loss"), 0.0))
                 except Exception as _gp_err:
                     logger.debug(f"gross pnl fetch error: {_gp_err}")
+                autopsy_html = ""
+                try:
+                    if orchestrator.autopsy is not None:
+                        autopsy_html = orchestrator.autopsy.render_html()
+                except Exception as _ap_err:
+                    logger.debug(f"autopsy render error: {_ap_err}")
 
                 session_name, _ = InstitutionalSignalEngine.get_ist_session()
                 mcb_active, mcb_min = orchestrator.is_mcb_tripped()
@@ -6450,6 +6554,8 @@ tr.stage-tp2 td:first-child {{ box-shadow:inset 3px 0 0 var(--success); }}
     <tbody>{reason_rows}</tbody>
   </table></div></div>
 </div>
+
+{autopsy_html}
 
 <h2 class="section-title">⏳ 5m Verification Queue · OrderBook Wall Check</h2>
 <div class="table-wrap"><div class="table-scroll"><table>
