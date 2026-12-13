@@ -98,6 +98,9 @@ try:
 except ImportError:
     HAS_PYMONGO = False
 
+# v13: Smart SL Brain - saara SL/TP yahin se (purana DynamicStopLoss / build_trade hata diya)
+from smart_sl import SmartSLBrain
+
 # v12: Confluence gate (HTF + X-Ray + Volume Profile + CVD + OI). Import fail ho to bot crash nahi hota.
 try:
     from confluence_gate import ConfluenceGate, HAS_VP, HAS_INST
@@ -135,10 +138,7 @@ class Config:
     SCORE_EXTREME = 75
 
     MIN_SCORE_FOR_SIGNAL = 54
-    MIN_RR = 2.0
-    TP1_RR = 1.0
-    TP2_RR = 2.0
-    TP3_RR = 3.5
+    # SL / TP ab smart_sl.py se (neeche "Smart SL" Config block dekho)
 
     MAX_SIGNALS_PER_DAY = 20
     ASSET_COOLDOWN_HOURS = 0.5
@@ -180,8 +180,6 @@ class Config:
     PENDING_VERIFICATION_CANDLES = 1
     VOLUME_DECAY_THRESHOLD = 0.55
     MAX_HOLD_TIME = 14400
-    TIME_DECAY_SECONDS = 3600
-    TIME_DECAY_THRESHOLD_PCT = 0.002
     HEALTH_EMERGENCY_THRESHOLD = 55
     TRADE_HEALTH_STALE_MINUTES = 25
     WS_HEALTH_CHECK_TIMEOUT = 1800
@@ -224,11 +222,6 @@ class Config:
     IMPULSE_PULLBACK_MIN = 0.20
     IMPULSE_PULLBACK_MAX = 0.55
     IMPULSE_WINDOW_SECONDS = 4 * 3600
-    IMPULSE_TP3_RR = 4.0
-
-    # Stop-loss limits (ATR 15m ke multiple mein)
-    MIN_SL_ATR_MULT = 1.1
-    MAX_SL_ATR_MULT = 2.6
 
     # Runner trailing (TP1 ke baad profit ko chalne dena)
     TRAIL_ATR_MULT = 2.2
@@ -268,6 +261,15 @@ class Config:
     FIXED_SL_ONLY = os.getenv("FIXED_SL_ONLY", "true").lower() == "true"
     REVERSAL_EXIT_ENABLED = os.getenv("REVERSAL_EXIT_ENABLED", "true").lower() == "true"
     REVERSAL_ALERT_COOLDOWN_SECONDS = int(os.getenv("REVERSAL_ALERT_COOLDOWN_SECONDS", "900"))
+
+    # ---------------- v13: Smart SL (smart_sl.py) - sab % mein ----------------
+    SL_MIN_PCT = float(os.getenv("SL_MIN_PCT", "0.40"))
+    SL_MAX_PCT = float(os.getenv("SL_MAX_PCT", "1.20"))
+    SL_WICK_BUFFER_ATR = float(os.getenv("SL_WICK_BUFFER_ATR", "0.20"))
+    SL_WICK_BUFFER_MIN_PCT = float(os.getenv("SL_WICK_BUFFER_MIN_PCT", "0.05"))
+    TP1_PCT = float(os.getenv("TP1_PCT", "1.00"))
+    TP2_PCT = float(os.getenv("TP2_PCT", "1.50"))
+    TP3_PCT = float(os.getenv("TP3_PCT", "3.00"))
 
 # =====================================================================
 # DATA VALIDATION
@@ -688,6 +690,7 @@ class TradeDatabase:
                     "win_rate": fb_wr,
                     "profit_factor": 0.0,
                     "total_pnl": float(fb.get("total_pnl", 0.0)),
+                    "gross_profit": 0.0, "gross_loss": 0.0,
                     "note": "No closed trades yet in SQLite; using memory counters only."
                 }
 
@@ -700,7 +703,9 @@ class TradeDatabase:
                 "losing_trades": total - wins,
                 "win_rate": win_rate,
                 "profit_factor": profit_factor,
-                "total_pnl": total_pnl
+                "total_pnl": total_pnl,
+                "gross_profit": gross_profit,
+                "gross_loss": gross_loss
             }
         finally:
             cur.close()
@@ -2908,53 +2913,8 @@ class InstitutionalSignalEngine:
         }
 
 # =====================================================================
-# DYNAMIC STOP LOSS
+# SL / TP -> smart_sl.py (SmartSLBrain). Purana DynamicStopLoss yahan se hata diya.
 # =====================================================================
-class DynamicStopLoss:
-    def __init__(self, topology):
-        self.topology = topology
-
-    def calculate(self, asset, direction, entry, atr):
-        buffer = max(atr * 0.8, entry * 0.004)
-        with self.topology.lock:
-            sr = self.topology.support_resistance[asset]
-            nearest_support, nearest_resistance = None, None
-            if sr["support"]:
-                c = [s for s in sr["support"] if s < entry and (entry - s) / entry < 0.06]
-                if c:
-                    nearest_support = max(c)
-            if sr["resistance"]:
-                c = [r for r in sr["resistance"] if r > entry and (r - entry) / entry < 0.06]
-                if c:
-                    nearest_resistance = min(c)
-
-        default_sl = entry + 1.5 * atr if direction == "SELL" else entry - 1.5 * atr
-        if direction == "SELL":
-            sl = (nearest_resistance + 0.4 * atr) if nearest_resistance else default_sl
-            if sl - entry > 1.8 * atr:
-                sl = default_sl
-            sl = max(sl, entry + buffer)
-        else:
-            sl = (nearest_support - 0.4 * atr) if nearest_support else default_sl
-            if entry - sl > 1.8 * atr:
-                sl = default_sl
-            sl = min(sl, entry - buffer)
-
-        risk = abs(entry - sl)
-        if risk < buffer * 0.5:
-            sl = entry - buffer if direction == "BUY" else entry + buffer
-            risk = buffer
-
-        if direction == "BUY":
-            tp1 = entry + Config.TP1_RR * risk
-            tp2 = entry + Config.TP2_RR * risk
-            tp3 = entry + Config.TP3_RR * risk
-        else:
-            tp1 = entry - Config.TP1_RR * risk
-            tp2 = entry - Config.TP2_RR * risk
-            tp3 = entry - Config.TP3_RR * risk
-
-        return sl, tp1, tp2, tp3, risk, Config.TP2_RR
 
 
 # =====================================================================
@@ -3210,7 +3170,8 @@ class TelegramPipeline:
 
     def fire_signal(self, asset, direction, price, sl, tp1, tp2, tp3, logic, news,
                     score, trade_id, session, rr, regime, signal_token=None, tier="HIGH", quantity=0.0, runner=False):
-        tp3_label = "🏃 TP3 (4R) + Trailing Runner (20%)" if runner else "🚀 TP3 (3.5R - 20%)"
+        tp3_label = (f"🏃 TP3 ({Config.TP3_PCT:.2f}% - 20% Runner)" if runner
+                     else f"🚀 TP3 ({Config.TP3_PCT:.2f}% - 20%)")
         dir_emoji = "🟢 LONG / BUY" if direction == "BUY" else "🔴 SHORT / SELL"
         tier_badge = "🔥 EXTREME" if tier == "EXTREME" else ("⚡ HIGH" if tier == "HIGH" else "✅ VALID")
         msg = (
@@ -3221,9 +3182,9 @@ class TelegramPipeline:
             f"🏆 <b>Quality:</b> {tier_badge} ({score}/100)\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━\n"
             f"💰 <b>Entry:</b> <code>{price:.2f}</code>\n"
-            f"🛑 <b>SL:</b> <code>{sl:.2f}</code>\n"
-            f"🎯 <b>TP1 (1R - 50%):</b> <code>{tp1:.2f}</code>\n"
-            f"🎯 <b>TP2 (2R - 30%):</b> <code>{tp2:.2f}</code>\n"
+            f"🛑 <b>SL ({abs(price - sl) / price * 100:.2f}%):</b> <code>{sl:.2f}</code>\n"
+            f"🎯 <b>TP1 ({Config.TP1_PCT:.2f}% - 50%):</b> <code>{tp1:.2f}</code>\n"
+            f"🎯 <b>TP2 ({Config.TP2_PCT:.2f}% - 30% + Profit Lock):</b> <code>{tp2:.2f}</code>\n"
             f"<b>{tp3_label}:</b> <code>{tp3:.2f}</code>\n"
             f"📦 <b>Qty:</b> <code>{quantity}</code> | <b>RR:</b> 1:{rr:.2f}\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -3318,12 +3279,6 @@ class ActiveTradeLifecycle:
                         to_close.append((tid, current_price, raw, f"MaxHold-{int(max_hold / 3600)}h"))
                         continue
 
-                    if (not trade.get('tp1_hit') and trade_duration > Config.TIME_DECAY_SECONDS and
-                            abs(current_price - trade['entry']) / max(trade['entry'], 1e-6) < Config.TIME_DECAY_THRESHOLD_PCT):
-                        raw = (current_price - trade['entry']) if trade['direction'] == 'BUY' else (trade['entry'] - current_price)
-                        to_close.append((tid, current_price, raw, "TimeDecay-60m"))
-                        continue
-
                 for tid, price, raw, reason in to_close:
                     self.orch._close_trade(tid, price, raw, reason)
                 gc.collect()
@@ -3408,7 +3363,10 @@ class BacktestEngine:
             direction = res["direction"]
             entry = price
             atr = self.topology.get_atr(symbol, period=14, tf=900) or (price * 0.008)
-            sl, tp1, tp2, tp3, risk, rr = self.dynamic_sl.calculate(symbol, direction, entry, atr)
+            _legacy_plan = self.dynamic_sl.calculate(symbol, direction, entry, atr)
+            if _legacy_plan is None:
+                continue          # SmartSL skip (late entry / no structure)
+            sl, tp1, tp2, tp3, risk, rr = _legacy_plan
 
             tp1_hit = tp2_hit = False
             exit_price, exit_reason = None, None
@@ -3600,27 +3558,6 @@ class ImpulseMomentumEngine:
         return out
 
     @staticmethod
-    def build_trade(direction: str, entry: float, atr: float, anchor: float) -> Optional[dict]:
-        """Structure-based SL (anchor), ATR se bounded. Bahut door anchor ho to trade skip (chase nahi)."""
-        if atr <= 0 or entry <= 0:
-            return None
-        min_d = max(Config.MIN_SL_ATR_MULT * atr, entry * 0.0035)
-        max_d = Config.MAX_SL_ATR_MULT * atr
-        wrong_side = (direction == "BUY" and anchor >= entry) or (direction == "SELL" and anchor <= entry)
-        dist = min_d if wrong_side else abs(entry - anchor)
-        if dist > max_d:
-            return None
-        dist = max(dist, min_d)
-        sign = 1 if direction == "BUY" else -1
-        return {
-            "sl": entry - sign * dist,
-            "tp1": entry + sign * Config.TP1_RR * dist,
-            "tp2": entry + sign * Config.TP2_RR * dist,
-            "tp3": entry + sign * Config.IMPULSE_TP3_RR * dist,
-            "risk": dist, "rr": Config.IMPULSE_TP3_RR,
-        }
-
-    @staticmethod
     def immediate_entry(imp: dict, price: float, atr: float, recent_move_atr: float) -> Tuple[bool, str]:
         if imp["strength"] < Config.IMPULSE_IMMEDIATE_MIN_STRENGTH:
             return False, f"strength {imp['strength']} < {Config.IMPULSE_IMMEDIATE_MIN_STRENGTH}"
@@ -3762,10 +3699,16 @@ class ImpulseMomentumEngine:
             if mode is None:
                 return None
 
-            trade = self.build_trade(d, price, atr, anchor)
-            if trade is None:
-                self._note(asset, f"{d} {mode}: stop too wide, skipped")
-                return {"ok": False, "reason": "StopTooWide", "gate": "ImpulseStop", "imp": imp}
+            with self.topology.lock:
+                _sr = self.topology.support_resistance.get(asset, {}) or {}
+                _sup = list(_sr.get("support", []) or [])
+                _res = list(_sr.get("resistance", []) or [])
+            _plan = SmartSLBrain.plan_from_data(d, price, atr, c15=c15, c5=c5, support=_sup,
+                                                resistance=_res, anchor=anchor, cfg=Config)
+            if not _plan.get("ok"):
+                self._note(asset, f"{d} {mode}: SmartSL skip - {_plan.get('reason')}")
+                return {"ok": False, "reason": f"SmartSL: {_plan.get('reason')}", "gate": "SmartSL", "imp": imp}
+            trade = _plan
 
             return {
                 "ok": True, "direction": d, "mode": mode, "entry": price, "atr": atr,
@@ -3960,8 +3903,9 @@ class ImpulseBacktester:
                                 anchor = pb - 0.3 * atr if d == "BUY" else pb + 0.3 * atr
                     if mode is not None:
                         entry = c[i + 1]["open"]
-                        plan = ImpulseMomentumEngine.build_trade(d, entry, atr, anchor)
-                        if plan is not None:
+                        plan = SmartSLBrain.plan_from_data(d, entry, atr, c15=c[max(0, i - 130):i + 1],
+                                                           anchor=anchor, cfg=Config)
+                        if plan.get("ok"):
                             trade = {
                                 "dir": d, "entry": entry, "sl0": plan["sl"], "sl": plan["sl"],
                                 "tp1": plan["tp1"], "tp2": plan["tp2"], "tp3": plan["tp3"], "risk": plan["risk"],
@@ -3991,13 +3935,13 @@ class ImpulseBacktester:
         # 2) targets
         if not t["tp1_hit"] and ((d == "BUY" and bar["high"] >= t["tp1"]) or (d == "SELL" and bar["low"] <= t["tp1"])):
             t["tp1_hit"] = True
-            t["realized_r"] += 0.5 * Config.TP1_RR
+            t["realized_r"] += 0.5 * abs(t["tp1"] - t["entry"]) / risk
             t["remaining"] -= 0.5
             if not Config.FIXED_SL_ONLY:      # v12: live bot ki tarah initial SL fixed
                 t["sl"] = t["entry"]
         if t["tp1_hit"] and not t["tp2_hit"] and ((d == "BUY" and bar["high"] >= t["tp2"]) or (d == "SELL" and bar["low"] <= t["tp2"])):
             t["tp2_hit"] = True
-            t["realized_r"] += 0.3 * Config.TP2_RR
+            t["realized_r"] += 0.3 * abs(t["tp2"] - t["entry"]) / risk
             t["remaining"] -= 0.3
             if not Config.FIXED_SL_ONLY:
                 t["sl"] = t["tp1"]
@@ -4098,7 +4042,7 @@ class AIOrchestrator:
         self.pending_queue = PendingVerificationQueue(
             self.topology, self.futures_stream, self.memory, self._correlation_shield_ok
         )
-        self.dynamic_sl = DynamicStopLoss(self.topology)
+        self.smart_sl = SmartSLBrain(self.topology, cfg=Config)
         self.health_engine = TradeHealthEngine(self.topology, self.cache)
         self.sizing_engine = PositionSizingEngine(self.memory)
         self.sizing_engine.sync_config_balance()
@@ -4452,8 +4396,18 @@ class AIOrchestrator:
                 breakdown["Confluence"] = conf_res.get("summary", "")
                 reason = f"{reason} | {conf_res.get('summary', '')}"
 
-            atr = self.topology.get_atr(asset, period=14, tf=900) or (price * 0.008)
-            sl, tp1, tp2, tp3, risk, rr = self.dynamic_sl.calculate(asset, direction, price, atr)
+            sl_plan = self.smart_sl.plan(asset, direction, price)
+            if not sl_plan["ok"]:
+                self.db.log_rejected(asset, price, score, f"SmartSL: {sl_plan['reason']}",
+                                     self.asset_state[asset]["volatility"],
+                                     breakdown.get("Regime", "V10_INST"),
+                                     "SmartSL", score_breakdown=json.dumps(breakdown),
+                                     status="REJECTED", direction=direction)
+                self.memory.update_state({"rejected_signals_count": 1})
+                logger.info(f"🧭 SmartSL skip [{asset}] {direction}: {sl_plan['reason']}")
+                return
+            sl, tp1, tp2, tp3, risk, rr = (sl_plan[k] for k in ("sl", "tp1", "tp2", "tp3", "risk", "rr"))
+            reason = f"{reason} | SL {sl_plan['sl_pct']:.2f}% {sl_plan['anchor_kind']}"
 
             sizing = self._size_signal(asset, direction, price, sl, score, self.asset_state[asset]["htf_trend"])
             if sizing.get("skipped"):
@@ -4649,8 +4603,8 @@ class AIOrchestrator:
                 inst_rev = bool(res.get("inst_reversal"))
             if not source and not inst_rev:
                 return
-            if not conf_ok:
-                return
+            if not conf_ok and not trade.get('profit_locked'):
+                return      # TP2 ke baad (80% booked) sirf opposite source kaafi hai
             if not source:
                 source = "Institutional"
             in_profit, raw, _est = self._trade_net_profit(trade, price)
@@ -4758,6 +4712,7 @@ class AIOrchestrator:
             if conf_res:
                 breakdown["Confluence"] = conf_res.get("summary", "")
                 logic = f"{logic} | {conf_res.get('summary', '')}"
+            logic = f"{logic} | SL {dec.get('sl_pct', 0.0):.2f}% {dec.get('anchor_kind', '')}"
             signal = {
                 'asset': asset, 'direction': direction, 'entry': price,
                 'sl': dec['sl'], 'tp1': dec['tp1'], 'tp2': dec['tp2'], 'tp3': dec['tp3'],
@@ -4873,10 +4828,16 @@ class AIOrchestrator:
             if signal.get('fast_track'):
                 sl, tp1, tp2, tp3 = signal['sl'], signal['tp1'], signal['tp2'], signal['tp3']
                 risk = abs(price - sl)
-                rr = float(signal.get('rr') or Config.IMPULSE_TP2_RR)
+                rr = float(signal.get('rr') or (abs(tp2 - price) / risk if risk > 0 else 0.0))
             else:
-                atr = self.topology.get_atr(asset, period=14, tf=900) or (price * 0.008)
-                sl, tp1, tp2, tp3, risk, rr = self.dynamic_sl.calculate(asset, direction, price, atr)
+                sl_plan = self.smart_sl.plan(asset, direction, price)
+                if not sl_plan["ok"]:
+                    self.db.log_rejected(asset, price, signal.get('score', 0),
+                                         f"SmartSL(final): {sl_plan['reason']}", signal['volatility'],
+                                         signal['regime'], "SmartSL", status="REJECTED", direction=direction)
+                    self.memory.update_state({"rejected_signals_count": 1})
+                    return
+                sl, tp1, tp2, tp3, risk, rr = (sl_plan[k] for k in ("sl", "tp1", "tp2", "tp3", "risk", "rr"))
             runner = bool(signal.get('runner'))
 
             sqs = signal['sqs']
@@ -4987,9 +4948,10 @@ class AIOrchestrator:
                 if trade.get('tp1_hit', False) and not trade.get('tp2_hit', False):
                     if (d == 'BUY' and price >= tp2) or (d == 'SELL' and price <= tp2):
                         trade['tp2_hit'] = True
+                        trade['profit_locked'] = True      # 80% book ho chuka; baaki 20% reversal par auto-exit
                         self.mongo.update_trade_fields(tid, {'tp2_hit': True})
                         self.db.update_trade_sqlite(tid, {'tp2_hit': 1})
-                        self.telegram.fire_partial_tp(tid, asset, d, "TP2 (80% Total Booked)", price, trade['sl'])
+                        self.telegram.fire_partial_tp(tid, asset, d, "TP2 (80% Booked - Profit Locked)", price, trade['sl'])
 
                 if trade.get('runner') and not trade.get('tp3_hit', False):
                     if (d == 'BUY' and price >= tp3) or (d == 'SELL' and price <= tp3):
@@ -5464,34 +5426,8 @@ def start_health_server(orchestrator):
                 return
 
             if path_only == "/api/state":
-               self._json(self._api_state())
-               return
-
-            if path_only == "/api/reset-pnl":
-               now = int(time.time())
-               bal = float(Config.ACCOUNT_BALANCE_USD)
-               orchestrator.memory.update_state({
-                   "total_pnl": 0.0,
-                   "total_wins": 0,
-                   "total_losses": 0,
-                   "total_trades_closed": 0,
-                   "consecutive_losses": 0,
-                   "wcb_until_ts": 0,
-                   "daily_cb_until_ts": 0,
-                   "weekly_cb_until_ts": 0,
-                   "daily_start_balance": bal,
-                   "weekly_start_balance": bal,
-                   "daily_reset_ts": now,
-                   "weekly_reset_ts": now,
-               }, absolute_keys={
-                   "total_pnl", "total_wins", "total_losses", "total_trades_closed",
-                   "consecutive_losses", "wcb_until_ts", "daily_cb_until_ts",
-                   "weekly_cb_until_ts", "daily_start_balance", "weekly_start_balance",
-                   "daily_reset_ts", "weekly_reset_ts"
-               })
-               orchestrator.sizing_engine.invalidate_cache()
-               self._json({"ok": True, "msg": "PnL & Weekly Loss Budget reset to 0.00", "balance": bal})
-               return
+                self._json(self._api_state())
+                return
 
             if path_only == "/api/diagnostics":
                 self._json({
@@ -5562,6 +5498,13 @@ def start_health_server(orchestrator):
                 win_pct = (wins / closed_total * 100.0) if closed_total > 0 else 0.0
                 loss_pct = (losses / closed_total * 100.0) if closed_total > 0 else 0.0
                 total_pnl = _to_float(mem.get("total_pnl"), 0.0)
+                gross_profit, gross_loss = 0.0, 0.0
+                try:
+                    _pm = orchestrator.db.get_performance_metrics(mem)
+                    gross_profit = _to_float(_pm.get("gross_profit"), 0.0)
+                    gross_loss = abs(_to_float(_pm.get("gross_loss"), 0.0))
+                except Exception as _gp_err:
+                    logger.debug(f"gross pnl fetch error: {_gp_err}")
 
                 session_name, _ = InstitutionalSignalEngine.get_ist_session()
                 mcb_active, mcb_min = orchestrator.is_mcb_tripped()
@@ -6451,10 +6394,20 @@ tr.stage-tp2 td:first-child {{ box-shadow:inset 3px 0 0 var(--success); }}
     <div class="kpi-val">{closed_total}</div>
     <div class="kpi-sub">{wins}W · {losses}L</div>
   </div>
+  <div class="kpi accent-success kpi-glow-up">
+    <div class="kpi-head"><div class="kpi-icon">🟢</div><div class="kpi-label">Gross Profit</div></div>
+    <div class="kpi-val up">▲ +${gross_profit:,.2f}</div>
+    <div class="kpi-sub">{wins} winning trades</div>
+  </div>
+  <div class="kpi accent-danger kpi-glow-down">
+    <div class="kpi-head"><div class="kpi-icon">🔴</div><div class="kpi-label">Gross Loss</div></div>
+    <div class="kpi-val down">▼ -${gross_loss:,.2f}</div>
+    <div class="kpi-sub">{losses} losing trades</div>
+  </div>
   <div class="kpi accent-extreme {pnl_glow_cls}">
-    <div class="kpi-head"><div class="kpi-icon">💰</div><div class="kpi-label">PnL</div></div>
+    <div class="kpi-head"><div class="kpi-icon">💰</div><div class="kpi-label">Net PnL</div></div>
     <div class="kpi-val {pnl_cls}">{pnl_arrow} ${total_pnl:+,.2f}</div>
-    <div class="kpi-sub">Net realized</div>
+    <div class="kpi-sub">Gross Profit - Gross Loss</div>
   </div>
 </section>
 
