@@ -4782,7 +4782,7 @@ class AIOrchestrator:
             tier = "EXTREME" if score >= 80 else ("HIGH" if score >= 65 else "VALID")
             token = f"V11-{asset}-{int(time.time() * 1000)}"
             trade_id = self.db.generate_trade_id()
-            logic = (f"{dec['kind']} {dec['mode']} | str:{score} | HTF:{dec['bias']}={dec['b']}"
+            logic = (f"{dec['kind']} {dec['mode']} | str:{score} | HTF:{dec['bias']}"
                      f"{' counter-trend' if dec['counter'] else ''} | ATR15:{dec['atr']:.2f}")
             breakdown = {"Regime": "IMPULSE", "Kind": dec["kind"], "Mode": dec["mode"],
                          "Strength": score, "HTFBias": dec["bias"], "CounterTrend": dec["counter"],
