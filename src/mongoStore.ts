@@ -11,6 +11,10 @@ export class MongoPersistence {
     return this.db !== null;
   }
 
+  getDb(): Db | null {
+    return this.db;
+  }
+
   async connect(): Promise<boolean> {
     if (!Config.MONGO_URI) {
       return false;
@@ -31,6 +35,8 @@ export class MongoPersistence {
         this.db.collection('trade_autopsy').createIndex({ trade_id: 1 }, { unique: true }),
         this.db.collection('signal_feed').createIndex({ signal_id: 1 }, { unique: true }),
         this.db.collection('signal_feed').createIndex({ fired_at: -1 }),
+        this.db.collection('users').createIndex({ email: 1 }, { unique: true }),
+        this.db.collection('payments').createIndex({ paymentId: 1 }, { unique: true }),
       ]);
       console.log('✅ MongoDB connected & indexes ready');
       return true;

@@ -12,30 +12,70 @@ function esc(val: unknown): string {
     .replace(/'/g, '&#39;');
 }
 
-function fmtMoney(n: number): string {
-  return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+export interface DashboardViewer {
+  email: string;
+  role: 'admin' | 'subscriber';
+  subscriptionExpiresAt?: number;
 }
 
-function fmtAssetPrice(n: number, pricePrecision = 2): string {
-  const digits = Math.max(2, Math.min(6, pricePrecision));
-  return n.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+function toFinite(val: unknown): number | null {
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  if (typeof val === 'string' && val.trim() !== '') {
+    const n = Number(val);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
 }
 
-function fmtQty(q: number, precision = 3): string {
-  const digits = Math.max(0, Math.min(6, precision));
-  return Number.isFinite(q) ? q.toFixed(digits).replace(/\.?0+$/, (m) => (m.startsWith('.') ? '' : m)) || '0' : '0';
+function fmtMoney(n: unknown): string {
+  const v = toFinite(n);
+  if (v === null) return '0.00';
+  return v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function fmtAssetPrice(n: unknown, pricePrecision = 2): string {
+  const v = toFinite(n);
+  if (v === null) return '—';
+  const p = toFinite(pricePrecision) ?? 2;
+  const digits = Math.max(2, Math.min(6, Math.trunc(p)));
+  return v.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+
+function fmtUsdPrice(n: unknown, pricePrecision = 2): string {
+  const s = fmtAssetPrice(n, pricePrecision);
+  return s === '—' ? '—' : `$${s}`;
+}
+
+function fmtFixed(n: unknown, digits = 2, fallback = '0.00'): string {
+  const v = toFinite(n);
+  if (v === null) return fallback;
+  return v.toFixed(digits);
+}
+
+function fmtLocaleNum(n: unknown, minDigits = 1, maxDigits = 1, fallback = '0.0'): string {
+  const v = toFinite(n);
+  if (v === null) return fallback;
+  return v.toLocaleString('en-US', { minimumFractionDigits: minDigits, maximumFractionDigits: maxDigits });
+}
+
+function fmtQty(q: unknown, precision = 3): string {
+  const v = toFinite(q);
+  if (v === null) return '0';
+  const p = toFinite(precision) ?? 3;
+  const digits = Math.max(0, Math.min(6, Math.trunc(p)));
+  return v.toFixed(digits).replace(/\.?0+$/, (m) => (m.startsWith('.') ? '' : m)) || '0';
 }
 
 function baseAssetName(symbol: string): string {
-  const upper = symbol.toUpperCase();
+  const upper = String(symbol ?? '').toUpperCase();
   if (upper.endsWith('USDT') && upper.length > 4) return upper.slice(0, -4);
   if (upper.endsWith('USDC') && upper.length > 4) return upper.slice(0, -4);
   if (upper.endsWith('USD') && upper.length > 3) return upper.slice(0, -3);
-  return upper;
+  return upper || 'ASSET';
 }
 
 function getAssetPalette(symbol: string): { tint: string; glow: string } {
-  const upper = symbol.toUpperCase();
+  const upper = String(symbol ?? '').toUpperCase();
   const known: Record<string, { tint: string; glow: string }> = {
     BTCUSDT: { tint: 'rgba(247,147,26,.10)', glow: 'linear-gradient(135deg,#f7931a,#ffb84d)' },
     ETHUSDT: { tint: 'rgba(98,126,234,.10)', glow: 'linear-gradient(135deg,#627eea,#8b9dff)' },
@@ -56,8 +96,9 @@ function getAssetPalette(symbol: string): { tint: string; glow: string } {
   return extras[hash % extras.length];
 }
 
-function fmtIstAndUtc(unixSec: number): { ist: string; utc: string } {
-  const safeSec = Number.isFinite(unixSec) && unixSec > 0 ? unixSec : Math.floor(Date.now() / 1000);
+function fmtIstAndUtc(unixSec: unknown): { ist: string; utc: string } {
+  const n = toFinite(unixSec);
+  const safeSec = n !== null && n > 0 ? n : Math.floor(Date.now() / 1000);
   const d = new Date(safeSec * 1000);
   const utc = `${d.toISOString().replace('T', ' ').slice(5, 19)} UTC`;
   const ist = `${d.toLocaleString('en-IN', {
@@ -72,30 +113,32 @@ function fmtIstAndUtc(unixSec: number): { ist: string; utc: string } {
   return { ist, utc };
 }
 
-function fmtSignedMoney(n: number): string {
-  const sign = n >= 0 ? '+' : '-';
-  return `${sign}$${fmtMoney(Math.abs(n))}`;
+function fmtSignedMoney(n: unknown): string {
+  const v = toFinite(n) ?? 0;
+  const sign = v >= 0 ? '+' : '-';
+  return `${sign}$${fmtMoney(Math.abs(v))}`;
 }
 
 function ctlForm(action: string, label: string, extra?: Record<string, string | number>, kind = 'primary'): string {
-  if (!Config.DASHBOARD_TOKEN) {
-    return "<span class='tok-missing'>⚠️ DASHBOARD_TOKEN set karein</span>";
-  }
   const hidden = Object.entries(extra ?? {})
     .map(([k, v]) => `<input type='hidden' name='${esc(k)}' value='${esc(v)}'>`)
     .join('');
+  const tokenField = Config.DASHBOARD_TOKEN
+    ? `<input type='password' name='token' placeholder='••••' class='tok-input'>`
+    : '';
   return (
     `<form method='post' action='${esc(action)}' class='ctl-form'>${hidden}` +
-    `<input type='password' name='token' placeholder='••••' class='tok-input'>` +
+    tokenField +
     `<button class='btn-ctl btn-${esc(kind)}' type='submit'>${esc(label)}</button></form>`
   );
 }
 
 function sparklineSvg(orch: AlphaBotOrchestrator, asset: AssetSymbol): string {
-  const candles = orch.candles[900][asset];
+  const candles = orch.candles?.[900]?.[asset] ?? [];
   if (!candles || candles.length < 5) return '';
   const recent = candles.slice(-24);
-  const prices = recent.map((c) => c.close);
+  const prices = recent.map((c) => toFinite(c?.close)).filter((p): p is number => p !== null);
+  if (prices.length < 5) return '';
   const pMin = Math.min(...prices);
   const pMax = Math.max(...prices);
   const pRange = pMax - pMin || 1.0;
@@ -117,42 +160,52 @@ function sparklineSvg(orch: AlphaBotOrchestrator, asset: AssetSymbol): string {
   );
 }
 
-export function renderDashboardHtml(orch: AlphaBotOrchestrator): string {
-  const mem = orch.store.memory;
+export function renderDashboardHtml(orch: AlphaBotOrchestrator, viewer?: DashboardViewer): string {
+  const isAdmin = !viewer || viewer.role === 'admin';
+  const mem = orch.store?.memory ?? {
+    accepted_signals_count: 0,
+    rejected_signals_count: 0,
+    total_wins: 0,
+    total_losses: 0,
+    total_trades_closed: 0,
+    total_pnl: 0,
+    gross_profit: 0,
+    gross_loss: 0,
+  };
   const nowSec = Math.floor(Date.now() / 1000);
-  const sessionUptime = Math.max(0, nowSec - orch.startTime);
+  const sessionUptime = Math.max(0, nowSec - (toFinite(orch.startTime) ?? nowSec));
   const sh = Math.floor(sessionUptime / 3600);
   const sm = Math.floor((sessionUptime % 3600) / 60);
   const uptimeStr = `${sh}h ${sm}m`;
 
-  const acceptedCnt = mem.accepted_signals_count;
-  const rejectedCnt = mem.rejected_signals_count;
-  const wins = mem.total_wins;
-  const losses = mem.total_losses;
-  const closedTotal = Math.max(mem.total_trades_closed, wins + losses);
+  const acceptedCnt = toFinite(mem.accepted_signals_count) ?? 0;
+  const rejectedCnt = toFinite(mem.rejected_signals_count) ?? 0;
+  const wins = toFinite(mem.total_wins) ?? 0;
+  const losses = toFinite(mem.total_losses) ?? 0;
+  const closedTotal = Math.max(toFinite(mem.total_trades_closed) ?? 0, wins + losses);
   const winPct = closedTotal > 0 ? (wins / closedTotal) * 100.0 : 0.0;
   const lossPct = closedTotal > 0 ? (losses / closedTotal) * 100.0 : 0.0;
-  const totalPnl = mem.total_pnl;
-  const grossProfit = mem.gross_profit;
-  const grossLoss = Math.abs(mem.gross_loss);
+  const totalPnl = toFinite(mem.total_pnl) ?? 0;
+  const grossProfit = toFinite(mem.gross_profit) ?? 0;
+  const grossLoss = Math.abs(toFinite(mem.gross_loss) ?? 0);
   const autopsyHtml = orch.autopsy ? orch.autopsy.renderHtml() : '';
 
   const session = getIstSession();
   const [mcbActive, mcbMin] = orch.isMcbTripped();
   const [dailyActive, dailyMin] = orch.isDailyCbActive();
   const [weeklyActive, weeklyMin] = orch.isWeeklyCbActive();
-  const fgVal = orch.fearGreed;
+  const fgVal = orch.fearGreed ?? 'N/A';
 
-  const activeTradesArr = Array.from(orch.store.activeTrades.values());
+  const activeTradesArr = Array.from(orch.store?.activeTrades?.values() ?? []);
   const activeCount = activeTradesArr.length;
   const activeAssets = new Set(activeTradesArr.map((t) => t.asset));
 
-  const pendingArr = Array.from(orch.store.pendingSignals.values());
+  const pendingArr = Array.from(orch.store?.pendingSignals?.values() ?? []);
   const pendingCount = pendingArr.length;
   const pendingAssets = new Set(pendingArr.map((p) => p.asset));
 
   const cbTripped = mcbActive || dailyActive || weeklyActive;
-  const resetForm = ctlForm('/reset_mcb', '↺ Reset', undefined, 'warning');
+  const resetForm = isAdmin ? ctlForm('/reset_mcb', '↺ Reset', undefined, 'warning') : '';
   const cbStatus = mcbActive
     ? `<span class='pill pill-bad'>🔴 MCB · ${mcbMin}m</span> ${resetForm}`
     : dailyActive
@@ -161,20 +214,34 @@ export function renderDashboardHtml(orch: AlphaBotOrchestrator): string {
         ? `<span class='pill pill-bad'>🔴 Weekly CB · ${weeklyMin}m</span> ${resetForm}`
         : "<span class='pill pill-ok'>🟢 CB Normal</span>";
 
+  const activeAssetList = Config.ASSETS ?? [];
   let nonZeroCvdAssets = 0;
-  const assetCardsHtml = Config.ASSETS.map((a) => {
-    const st = orch.assetState[a];
-    const prec = orch.getSymbolPrecision(a);
+  const assetCardsHtml = activeAssetList.map((a) => {
+    const st = orch.assetState?.[a] ?? {
+      price: undefined,
+      cvd: 0,
+      funding_rate: 0,
+      ob_imbalance: 1.0,
+      rsi: 50,
+      adx: 20,
+      absorption_score: 0,
+      absorption_dir: '',
+      trend: 'NEUTRAL',
+      htf_trend: 'NEUTRAL',
+      oi_quadrant: '⚪ Neutral',
+    };
+    const prec = orch.getSymbolPrecision(a) ?? { pricePrecision: 2, quantityPrecision: 3 };
     const pal = getAssetPalette(a);
-    const priceVal = st.price;
-    const cvdVal = st.cvd;
+    const priceNum = toFinite(st.price);
+    const priceDisplay = priceNum !== null && priceNum > 0 ? fmtUsdPrice(priceNum, prec.pricePrecision) : '—';
+    const cvdVal = toFinite(st.cvd) ?? 0;
     if (Math.abs(cvdVal) > 0) nonZeroCvdAssets += 1;
-    const frPct = st.funding_rate * 100.0;
-    const obRat = st.ob_imbalance;
-    const rsiVal = st.rsi;
-    const adxVal = st.adx;
-    const absScore = st.absorption_score;
-    const absDir = (st.absorption_dir || '').toUpperCase();
+    const frPct = (toFinite(st.funding_rate) ?? 0) * 100.0;
+    const obRat = toFinite(st.ob_imbalance) ?? 1.0;
+    const rsiVal = toFinite(st.rsi) ?? 50.0;
+    const adxVal = toFinite(st.adx) ?? 20.0;
+    const absScore = toFinite(st.absorption_score) ?? 0;
+    const absDir = String(st.absorption_dir || '').toUpperCase();
     const t15Txt = st.trend || 'NEUTRAL';
     const t1hTxt = st.htf_trend || 'NEUTRAL';
     const oiQ = st.oi_quadrant || '⚪ Neutral';
@@ -209,7 +276,7 @@ export function renderDashboardHtml(orch: AlphaBotOrchestrator): string {
             <span class="asset-sym-dot" style="background:${pal.glow}"></span>
             <span class="asset-sym">${esc(Config.DISPLAY_NAMES[a] ?? a)}</span>
           </div>
-          <span class="asset-price">$${fmtAssetPrice(priceVal, prec.pricePrecision)}</span>
+          <span class="asset-price">${priceDisplay}</span>
         </div>
         ${sparkSvg}
         <div class="asset-body">
@@ -227,25 +294,25 @@ export function renderDashboardHtml(orch: AlphaBotOrchestrator): string {
           </div>
           <div class="asset-row">
             <span class="ar-lbl">Funding</span>
-            <b class="mono">${frPct >= 0 ? '+' : ''}${frPct.toFixed(4)}%</b>
+            <b class="mono">${frPct >= 0 ? '+' : ''}${fmtFixed(frPct, 4)}%</b>
           </div>
           <div class="asset-row">
             <span class="ar-lbl">OrderBook</span>
             <div class="ob-wrap">
-              <span class="mono">${obRat.toFixed(2)}×</span>
-              <div class="ob-bar" title="Bid ${bidPct.toFixed(0)}% / Ask ${askPct.toFixed(0)}%">
-                <div class="ob-bid" style="width:${bidPct.toFixed(1)}%"></div>
-                <div class="ob-ask" style="width:${askPct.toFixed(1)}%"></div>
+              <span class="mono">${fmtFixed(obRat, 2)}×</span>
+              <div class="ob-bar" title="Bid ${fmtFixed(bidPct, 0)}% / Ask ${fmtFixed(askPct, 0)}%">
+                <div class="ob-bid" style="width:${fmtFixed(bidPct, 1)}%"></div>
+                <div class="ob-ask" style="width:${fmtFixed(askPct, 1)}%"></div>
               </div>
             </div>
           </div>
           <div class="asset-row">
             <span class="ar-lbl">RSI / ADX</span>
-            <b class="mono">${rsiVal.toFixed(1)} / ${adxVal.toFixed(1)}</b>
+            <b class="mono">${fmtFixed(rsiVal, 1)} / ${fmtFixed(adxVal, 1)}</b>
           </div>
           <div class="asset-row">
             <span class="ar-lbl">CVD</span>
-            <b class="${cvdCls}">${cvdArrow} ${cvdVal >= 0 ? '+' : ''}${cvdVal.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}</b>
+            <b class="${cvdCls}">${cvdArrow} ${cvdVal >= 0 ? '+' : ''}${fmtLocaleNum(cvdVal, 1, 1, '0.0')}</b>
           </div>
           <div class="asset-row">
             <span class="ar-lbl">Absorption</span>
@@ -262,16 +329,16 @@ export function renderDashboardHtml(orch: AlphaBotOrchestrator): string {
   }).join('');
 
   const pendingRows =
-    pendingArr
+    (pendingArr ?? [])
       .map((p) => {
         const dirCls = p.direction === 'BUY' ? 'up' : 'down';
         return (
           `<tr>` +
           `<td><b>${esc(p.asset)}</b></td>` +
           `<td><span class='${dirCls} mono'>${esc(p.direction)}</span></td>` +
-          `<td class='mono'>$${fmtMoney(p.entry)}</td>` +
-          `<td class='mono'><b>${p.score}</b></td>` +
-          `<td>${esc(p.confidence)}</td>` +
+          `<td class='mono'>${fmtUsdPrice(p.entry)}</td>` +
+          `<td class='mono'><b>${toFinite(p.score) ?? 0}</b></td>` +
+          `<td>${esc(p.confidence ?? '—')}</td>` +
           `<td><span class='pill pill-warn'>⏳ Waiting 5m + OB…</span></td>` +
           `</tr>`
         );
@@ -280,28 +347,26 @@ export function renderDashboardHtml(orch: AlphaBotOrchestrator): string {
     "<tr><td colspan='6'><div class='empty-state'><div class='empty-ico'>⏳</div><div class='empty-title'>No signals waiting</div><div class='empty-sub'>5m verification queue is empty</div></div></td></tr>";
 
   const activeRows =
-    activeTradesArr
+    (activeTradesArr ?? [])
       .map((trade) => {
         const sym = trade.asset as AssetSymbol;
-        const prec = orch.getSymbolPrecision(sym);
-        const curr = orch.assetState[sym]?.price ?? trade.entry;
-        const rawMove = trade.direction === 'BUY' ? curr - trade.entry : trade.entry - curr;
-        const qty = trade.quantity > 0 ? trade.quantity : 1;
-        const entryQty = trade.entry_qty > 0 ? trade.entry_qty : qty;
-        const remFrac = trade.remaining_fraction ?? 1.0;
-        const remQty =
-          typeof trade.remaining_qty === 'number' && Number.isFinite(trade.remaining_qty)
-            ? trade.remaining_qty
-            : entryQty * remFrac;
+        const prec = orch.getSymbolPrecision(sym) ?? { pricePrecision: 2, quantityPrecision: 3 };
+        const entryVal = toFinite(trade.entry);
+        const curr = toFinite(orch.assetState?.[sym]?.price) ?? entryVal;
+        const rawMove = entryVal !== null && curr !== null ? (trade.direction === 'BUY' ? curr - entryVal : entryVal - curr) : 0;
+        const qty = (toFinite(trade.quantity) ?? 0) > 0 ? Number(trade.quantity) : 1;
+        const entryQty = (toFinite(trade.entry_qty) ?? 0) > 0 ? Number(trade.entry_qty) : qty;
+        const remFrac = toFinite(trade.remaining_fraction) ?? 1.0;
+        const remQty = toFinite(trade.remaining_qty) ?? entryQty * remFrac;
         const notionalUsd =
-          typeof trade.notional_usd === 'number' && trade.notional_usd > 0
-            ? trade.notional_usd
-            : entryQty * trade.entry;
+          (toFinite(trade.notional_usd) ?? 0) > 0
+            ? Number(trade.notional_usd)
+            : entryQty * (entryVal ?? 0);
         const remPct = Math.round(remFrac * 100);
         const baseCoin = baseAssetName(trade.asset);
 
         const pnl = rawMove * qty * remFrac;
-        const pnlPct = trade.entry ? (rawMove / trade.entry) * 100.0 : 0.0;
+        const pnlPct = entryVal ? (rawMove / entryVal) * 100.0 : 0.0;
         const pnlCls = pnl >= 0 ? 'up' : 'down';
         const pnlArrow = pnl >= 0 ? '▲' : '▼';
         const dirCls = trade.direction === 'BUY' ? 'up' : 'down';
@@ -312,7 +377,9 @@ export function renderDashboardHtml(orch: AlphaBotOrchestrator): string {
             ? ["<span class='pill pill-warn'>🛡️ TP1 Booked (50%) · 50% Open</span>", 'stage-tp1']
             : ["<span class='pill pill-accent'>⏳ Waiting TP1</span>", 'stage-open'];
 
-        const btn = ctlForm('/close_trade', '× Close', { id: trade.id }, 'danger');
+        const btn = isAdmin
+          ? ctlForm('/close_trade', '× Close', { id: trade.id }, 'danger')
+          : "<span class='pill pill-muted'>🔒 Read-Only</span>";
         return (
           `<tr class='${rowStage}'>` +
           `<td class='mono'>#${esc(trade.id)}</td>` +
@@ -322,15 +389,15 @@ export function renderDashboardHtml(orch: AlphaBotOrchestrator): string {
           `<div><b>${esc(fmtQty(entryQty, prec.quantityPrecision))} ${esc(baseCoin)}</b> <span class='dim'>($${fmtMoney(notionalUsd)})</span></div>` +
           `<div class='qty-rem'>Rem: ${esc(fmtQty(remQty, prec.quantityPrecision + 1))} ${esc(baseCoin)} (${remPct}%)</div>` +
           `</td>` +
-          `<td class='mono'>$${fmtAssetPrice(trade.entry, prec.pricePrecision)}</td>` +
-          `<td class='mono'>$${fmtAssetPrice(curr, prec.pricePrecision)}</td>` +
-          `<td class='mono'>$${fmtAssetPrice(trade.sl, prec.pricePrecision)}</td>` +
-          `<td class='mono tp-cell'><span class='tp-num'>$${fmtAssetPrice(trade.tp1, prec.pricePrecision)}</span> <span class='tp-sep'>/</span> ` +
-          `<span class='tp-num'>$${fmtAssetPrice(trade.tp2, prec.pricePrecision)}</span> <span class='tp-sep'>/</span> ` +
-          `<span class='tp-num'>$${fmtAssetPrice(trade.tp3, prec.pricePrecision)}</span></td>` +
+          `<td class='mono'>${fmtUsdPrice(trade.entry, prec.pricePrecision)}</td>` +
+          `<td class='mono'>${fmtUsdPrice(curr, prec.pricePrecision)}</td>` +
+          `<td class='mono'>${fmtUsdPrice(trade.sl, prec.pricePrecision)}</td>` +
+          `<td class='mono tp-cell'><span class='tp-num'>${fmtUsdPrice(trade.tp1, prec.pricePrecision)}</span> <span class='tp-sep'>/</span> ` +
+          `<span class='tp-num'>${fmtUsdPrice(trade.tp2, prec.pricePrecision)}</span> <span class='tp-sep'>/</span> ` +
+          `<span class='tp-num'>${fmtUsdPrice(trade.tp3, prec.pricePrecision)}</span></td>` +
           `<td>${tpStatus}</td>` +
           `<td class='${pnlCls} mono'><b>${pnlArrow} ${fmtSignedMoney(pnl)}</b>` +
-          `<span class='pnl-pct'>(${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(2)}%)</span></td>` +
+          `<span class='pnl-pct'>(${pnlPct >= 0 ? '+' : ''}${fmtFixed(pnlPct, 2)}%)</span></td>` +
           `<td>${btn}</td></tr>`
         );
       })
@@ -338,10 +405,10 @@ export function renderDashboardHtml(orch: AlphaBotOrchestrator): string {
     "<tr><td colspan='11'><div class='empty-state'><div class='empty-ico'>🛌</div><div class='empty-title'>No active trades</div><div class='empty-sub'>Waiting for next signal…</div></div></td></tr>";
 
   const signalFeedRows =
-    orch.store.signalFeed
+    (orch.store?.signalFeed ?? [])
       .slice(0, 15)
       .map((sig) => {
-        const pxDigits = sig.price_precision ?? orch.getSymbolPrecision(sig.asset).pricePrecision;
+        const pxDigits = toFinite(sig.price_precision) ?? orch.getSymbolPrecision(sig.asset)?.pricePrecision ?? 2;
         const ts = fmtIstAndUtc(sig.fired_at);
         const dirBadge =
           sig.direction === 'BUY'
@@ -378,12 +445,12 @@ export function renderDashboardHtml(orch: AlphaBotOrchestrator): string {
           `<td><b>${esc(sig.asset)}</b></td>` +
           `<td>${dirBadge}</td>` +
           `<td>${srcBadge}</td>` +
-          `<td class='mono'><b>${sig.score}</b></td>` +
-          `<td class='mono'>$${fmtAssetPrice(sig.entry, pxDigits)}</td>` +
-          `<td class='mono'>$${fmtAssetPrice(sig.sl, pxDigits)}</td>` +
-          `<td class='mono tp-cell'><span class='tp-num'>$${fmtAssetPrice(sig.tp1, pxDigits)}</span> <span class='tp-sep'>/</span> ` +
-          `<span class='tp-num'>$${fmtAssetPrice(sig.tp2, pxDigits)}</span> <span class='tp-sep'>/</span> ` +
-          `<span class='tp-num'>$${fmtAssetPrice(sig.tp3, pxDigits)}</span></td>` +
+          `<td class='mono'><b>${toFinite(sig.score) ?? 0}</b></td>` +
+          `<td class='mono'>${fmtUsdPrice(sig.entry, pxDigits)}</td>` +
+          `<td class='mono'>${fmtUsdPrice(sig.sl, pxDigits)}</td>` +
+          `<td class='mono tp-cell'><span class='tp-num'>${fmtUsdPrice(sig.tp1, pxDigits)}</span> <span class='tp-sep'>/</span> ` +
+          `<span class='tp-num'>${fmtUsdPrice(sig.tp2, pxDigits)}</span> <span class='tp-sep'>/</span> ` +
+          `<span class='tp-num'>${fmtUsdPrice(sig.tp3, pxDigits)}</span></td>` +
           `<td>${statusBadge}</td>` +
           `</tr>`
         );
@@ -392,7 +459,7 @@ export function renderDashboardHtml(orch: AlphaBotOrchestrator): string {
     "<tr><td colspan='9'><div class='empty-state'><div class='empty-ico'>📡</div><div class='empty-title'>No fired signals yet</div><div class='empty-sub'>Latest 15 live signals will persist &amp; appear here</div></div></td></tr>";
 
   const obsRows =
-    orch.store.observations
+    (orch.store?.observations ?? [])
       .slice(0, 15)
       .map((obs) => {
         const stRaw = obs.status || 'NO SETUP';
@@ -411,19 +478,19 @@ export function renderDashboardHtml(orch: AlphaBotOrchestrator): string {
         return (
           `<tr>` +
           `<td><b>${esc(obs.asset)}</b></td>` +
-          `<td class='mono dim'>${esc(obs.time)}</td>` +
-          `<td class='mono'>$${fmtMoney(obs.price)}</td>` +
-          `<td>${esc(obs.direction)}</td>` +
-          `<td class='mono'><b>${obs.score}</b></td>` +
+          `<td class='mono dim'>${esc(obs.time ?? '—')}</td>` +
+          `<td class='mono'>${fmtUsdPrice(obs.price)}</td>` +
+          `<td>${esc(obs.direction ?? '—')}</td>` +
+          `<td class='mono'><b>${toFinite(obs.score) ?? 0}</b></td>` +
           `<td>${stPill}</td>` +
-          `<td class='reason-cell'>${esc(obs.reason.slice(0, 95))}</td>` +
+          `<td class='reason-cell'>${esc(String(obs.reason ?? '').slice(0, 95))}</td>` +
           `</tr>`
         );
       })
       .join('') ||
     "<tr><td colspan='7'><div class='empty-state'><div class='empty-ico'>📡</div><div class='empty-title'>Waiting for next 15m close</div><div class='empty-sub'>Signal evaluations will appear here</div></div></td></tr>";
 
-  const radar = orch.radar() as Record<
+  const radar = (orch.radar() ?? {}) as Record<
     string,
     {
       scan?: Record<string, { range_atr?: number; vol_ratio?: number; thrust_atr?: number }>;
@@ -432,7 +499,7 @@ export function renderDashboardHtml(orch: AlphaBotOrchestrator): string {
     }
   >;
 
-  const radarRows = Config.ASSETS.map((aSym) => {
+  const radarRows = activeAssetList.map((aSym) => {
     const rr = radar[aSym] ?? {};
     const s5 = rr.scan?.['5m'] ?? {};
     const s15 = rr.scan?.['15m'] ?? {};
@@ -454,13 +521,13 @@ export function renderDashboardHtml(orch: AlphaBotOrchestrator): string {
 
   const p15 = Config.IMPULSE_PARAMS[900];
   const p5 = Config.IMPULSE_PARAMS[300];
-  const fun = orch.store.getRejectionFunnel(24);
+  const fun = orch.store?.getRejectionFunnel(24) ?? { gates: [], reasons: [] };
   const gateRows =
-    fun.gates
+    (fun.gates ?? [])
       .map((g) => `<tr><td class='reason-cell'>${esc(g.gate)}</td><td class='mono'>${g.count}</td></tr>`)
       .join('') || "<tr><td colspan='2' class='dim'>No data yet</td></tr>";
   const reasonRows =
-    fun.reasons
+    (fun.reasons ?? [])
       .map((r) => `<tr><td class='reason-cell'>${esc(r.reason)}</td><td class='mono'>${r.count}</td></tr>`)
       .join('') || "<tr><td colspan='2' class='dim'>No data yet</td></tr>";
 
@@ -471,7 +538,7 @@ export function renderDashboardHtml(orch: AlphaBotOrchestrator): string {
   const winBarW = ratioSum > 0 ? (winPct / ratioSum) * 100.0 : 50.0;
   const lossBarW = ratioSum > 0 ? (lossPct / ratioSum) * 100.0 : 50.0;
   const cvdBadgeCls = nonZeroCvdAssets > 0 ? 'pill-ok' : 'pill-warn';
-  const cvdBadgeTxt = `📊 CVD Active: ${nonZeroCvdAssets}/${Config.ASSETS.length}`;
+  const cvdBadgeTxt = `📊 CVD Active: ${nonZeroCvdAssets}/${activeAssetList.length}`;
   const safeOwner = esc(Config.OWNER_NAME);
   const hdrCbCls = cbTripped ? 'cb-tripped' : '';
   const stream = orch.getStreamStatus();
@@ -480,6 +547,18 @@ export function renderDashboardHtml(orch: AlphaBotOrchestrator): string {
     stream.mode === '1S_WS_LIVE'
       ? `<span class="pill pill-ok">📡 ${streamProviderLabel} • 1S WS LIVE</span>`
       : `<span class="pill pill-warn">📡 ${streamProviderLabel} • REST FALLBACK</span>`;
+
+  const roleChipHtml = viewer
+    ? viewer.role === 'admin'
+      ? `<span class="pill pill-extreme">👑 ADMIN · ${esc(viewer.email)}</span>`
+      : `<span class="pill pill-accent">💎 PRO · ${esc(viewer.email)}${viewer.subscriptionExpiresAt ? ` · Exp ${new Date(viewer.subscriptionExpiresAt * 1000).toLocaleDateString('en-IN', { day: '2-digit', month: 'short' })}` : ''}</span>`
+    : '';
+  const logoutBtnHtml = viewer
+    ? `<form method="post" action="/logout" style="display:inline;margin:0"><button type="submit" class="btn-ctl btn-warning">Logout</button></form>`
+    : '';
+  const adminLinksHtml = isAdmin
+    ? `<a href="/backtest?symbol=${esc(activeAssetList[0] ?? 'BTCUSDT')}&days=180" target="_blank">🧪 Backtest ${esc(baseAssetName(activeAssetList[0] ?? 'BTCUSDT'))} 180d</a><a href="/backtest/result" target="_blank">📈 Result</a>`
+    : '';
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -1075,11 +1154,13 @@ tr.stage-tp2 td:first-child { box-shadow:inset 3px 0 0 var(--success); }
       <span class="owner-chip">👤 ${safeOwner}</span>
     </div>
     <div class="hdr-right">
+      ${roleChipHtml}
       <button type="button" id="alerts-toggle-btn" class="alert-toggle-btn" onclick="window.__alphaToggleAlerts && window.__alphaToggleAlerts()">
         Enable Live Alerts 🔔
       </button>
       ${streamBadgeHtml}
       <span class="live-badge"><span class="live-dot"></span>LIVE</span>
+      ${logoutBtnHtml}
     </div>
   </div>
   <div class="hdr-row hdr-mid">
@@ -1225,8 +1306,7 @@ ${autopsyHtml}
   <a href="/api/signals" target="_blank">🚨 Signal Feed API</a>
   <a href="/api/state" target="_blank">🧩 API State</a>
   <a href="/api/diagnostics" target="_blank">🩺 Diagnostics</a>
-  <a href="/backtest?symbol=${esc(Config.ASSETS[0] ?? 'BTCUSDT')}&days=180" target="_blank">🧪 Backtest ${esc(baseAssetName(Config.ASSETS[0] ?? 'BTCUSDT'))} 180d</a>
-  <a href="/backtest/result" target="_blank">📈 Result</a>
+  ${adminLinksHtml}
 </div>
 
 <footer class="foot">

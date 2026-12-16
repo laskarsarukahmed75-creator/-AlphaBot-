@@ -20,6 +20,7 @@ import {
 } from './indicators.js';
 import { planSmartSL } from './smartSl.js';
 import { InMemoryStore } from './store.js';
+import { notifyTradeEvent } from './telegram.js';
 import {
   ActiveTrade,
   AssetState,
@@ -876,8 +877,12 @@ export class AlphaBotOrchestrator {
   ) {
     const prec = this.getSymbolPrecision(trade.asset);
     const digits = Math.max(2, Math.min(6, prec.pricePrecision));
-    const fmtPx = (v: number) =>
-      v.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+    const fmtPx = (v: unknown) => {
+      const n = Number(v);
+      return Number.isFinite(n)
+        ? n.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })
+        : '—';
+    };
     const signalId = `SIG-${trade.id}`;
     const eventId = `${trade.id}:${eventType}`;
     const nowSec = Math.floor(Date.now() / 1000);
@@ -940,6 +945,8 @@ export class AlphaBotOrchestrator {
       ts: Date.now(),
       message,
     });
+
+    void notifyTradeEvent(trade, eventType, triggerPrice, prec.pricePrecision);
   }
 
   isMcbTripped(): [boolean, number] {

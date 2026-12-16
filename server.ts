@@ -1,27 +1,65 @@
 import crypto from 'node:crypto';
-import express, { Request, Response } from 'express';
+import express, { NextFunction, Request, Response } from 'express';
+import { AuthenticatedRequest, AuthBillingService } from './src/authBilling.js';
 import { Config } from './src/config.js';
 import { renderDashboardHtml } from './src/dashboard.js';
 import { AlphaBotOrchestrator } from './src/orchestrator.js';
 import { AssetSymbol } from './src/types.js';
 
 const orchestrator = new AlphaBotOrchestrator();
+const authBilling = new AuthBillingService(orchestrator.store.mongo);
 const app = express();
+
+app.set('trust proxy', 1);
+
+app.use((req: Request, res: Response, next: NextFunction) => {
+  if (req.path === '/api/billing/webhook') {
+    next();
+    return;
+  }
+  express.json()(req, res, next);
+});
 app.use(express.urlencoded({ extended: false }));
 
 function tokenOk(token: unknown): boolean {
-  if (!Config.DASHBOARD_TOKEN) return false;
+  if (!Config.DASHBOARD_TOKEN) return true;
   const a = Buffer.from(String(token ?? ''), 'utf8');
   const b = Buffer.from(Config.DASHBOARD_TOKEN, 'utf8');
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
 }
 
-app.get(['/', '/health'], (_req: Request, res: Response) => {
-  res.status(200).type('html').send(renderDashboardHtml(orchestrator));
+app.get('/health', (_req: Request, res: Response) => {
+  res.status(200).json({
+    status: 'ok',
+    version: Config.VERSION,
+    uptime_s: Math.max(0, Math.floor(Date.now() / 1000) - orchestrator.startTime),
+  });
 });
 
-app.get('/api/state', (_req: Request, res: Response) => {
+authBilling.registerRoutes(app);
+
+app.get('/', async (req: AuthenticatedRequest, res: Response) => {
+  const user = req.authUser;
+  if (!user) {
+    const claimed = await authBilling.hasClaimedAdmin();
+    res.status(200).type('html').send(authBilling.renderAuthPage({ showSetup: !claimed }));
+    return;
+  }
+  if (!authBilling.isSubscriptionActive(user)) {
+    res.status(200).type('html').send(authBilling.renderSubscribePage(user));
+    return;
+  }
+  res.status(200).type('html').send(
+    renderDashboardHtml(orchestrator, {
+      email: user.email,
+      role: user.role,
+      subscriptionExpiresAt: user.subscriptionExpiresAt,
+    }),
+  );
+});
+
+app.get('/api/state', authBilling.requireActiveSubscriber, (_req: Request, res: Response) => {
   const mem = orchestrator.store.memory;
   const trades = Array.from(orchestrator.store.activeTrades.values());
   const wins = mem.total_wins;
@@ -66,14 +104,14 @@ app.get('/api/state', (_req: Request, res: Response) => {
   });
 });
 
-app.get('/api/signals', (_req: Request, res: Response) => {
+app.get('/api/signals', authBilling.requireActiveSubscriber, (_req: Request, res: Response) => {
   res.json({
     signal_feed: orchestrator.store.signalFeed,
     alert_events: orchestrator.store.alertEvents,
   });
 });
 
-app.get('/api/alerts/stream', (req: Request, res: Response) => {
+app.get('/api/alerts/stream', authBilling.requireActiveSubscriber, (req: Request, res: Response) => {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache, no-transform',
@@ -110,14 +148,14 @@ app.get('/api/alerts/stream', (req: Request, res: Response) => {
   });
 });
 
-app.get('/api/diagnostics', (_req: Request, res: Response) => {
+app.get('/api/diagnostics', authBilling.requireActiveSubscriber, (_req: Request, res: Response) => {
   res.json({
     funnel_24h: orchestrator.store.getRejectionFunnel(24),
     radar: orchestrator.radar(),
   });
 });
 
-app.get(['/api/autopsy', '/autopsy.csv'], (req: Request, res: Response) => {
+app.get(['/api/autopsy', '/autopsy.csv'], authBilling.requireActiveSubscriber, (req: Request, res: Response) => {
   if (!orchestrator.autopsy) {
     res.status(404).json({ enabled: false, note: 'Trade Autopsy disabled (AUTOPSY_ENABLED=false)' });
     return;
@@ -136,7 +174,7 @@ app.get(['/api/autopsy', '/autopsy.csv'], (req: Request, res: Response) => {
   }
 });
 
-app.get(['/backtest', '/backtest/result'], (req: Request, res: Response) => {
+app.get(['/backtest', '/backtest/result'], authBilling.requireAdmin, (req: Request, res: Response) => {
   if (Config.DASHBOARD_TOKEN && !tokenOk(req.query.token)) {
     res.status(403).json({ error: 'token required (?token=...)' });
     return;
@@ -159,7 +197,7 @@ app.get(['/backtest', '/backtest/result'], (req: Request, res: Response) => {
   });
 });
 
-app.get('/rejections', (_req: Request, res: Response) => {
+app.get('/rejections', authBilling.requireActiveSubscriber, (_req: Request, res: Response) => {
   res.json(
     orchestrator.store.rejections.slice(0, 50).map((r) => ({
       time: r.time,
@@ -174,26 +212,26 @@ app.get('/rejections', (_req: Request, res: Response) => {
   );
 });
 
-app.get('/observations', (_req: Request, res: Response) => {
+app.get('/observations', authBilling.requireActiveSubscriber, (_req: Request, res: Response) => {
   res.json(orchestrator.store.observations.slice(0, 50));
 });
 
-app.get(['/reset_mcb', '/close_trade'], (_req: Request, res: Response) => {
-  res.status(405).type('text/plain').send('Yeh action sirf dashboard form (POST + token) se chalega.');
+app.get(['/reset_mcb', '/close_trade'], authBilling.requireAdmin, (_req: Request, res: Response) => {
+  res.status(405).type('text/plain').send('Yeh action sirf dashboard form (POST) se chalega.');
 });
 
-app.post('/reset_mcb', (req: Request, res: Response) => {
+app.post('/reset_mcb', authBilling.requireAdmin, (req: Request, res: Response) => {
   if (!tokenOk(req.body?.token)) {
-    res.status(403).type('text/plain').send('Forbidden: token galat ya DASHBOARD_TOKEN set nahi hai.');
+    res.status(403).type('text/plain').send('Forbidden: DASHBOARD_TOKEN galat hai.');
     return;
   }
   orchestrator.store.resetCircuitBreakers();
   res.redirect(303, '/');
 });
 
-app.post('/close_trade', (req: Request, res: Response) => {
+app.post('/close_trade', authBilling.requireAdmin, (req: Request, res: Response) => {
   if (!tokenOk(req.body?.token)) {
-    res.status(403).type('text/plain').send('Forbidden: token galat ya DASHBOARD_TOKEN set nahi hai.');
+    res.status(403).type('text/plain').send('Forbidden: DASHBOARD_TOKEN galat hai.');
     return;
   }
   const tid = parseInt(String(req.body?.id ?? '0'), 10);
@@ -208,7 +246,7 @@ app.post('/close_trade', (req: Request, res: Response) => {
 });
 
 app.use((_req: Request, res: Response) => {
-  res.status(200).json({ status: 'online', version: Config.VERSION });
+  res.status(404).json({ error: 'Not found' });
 });
 
 const port = Number(process.env.PORT || 3000);

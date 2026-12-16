@@ -222,46 +222,47 @@ export class TradeAutopsy {
       `<div class='kpi ${accent}'><div class='kpi-head'><div class='kpi-label'>${esc(label)}</div></div>` +
       `<div class='kpi-val ${cls}'>${val}</div><div class='kpi-sub'>${esc(sub)}</div></div>`;
 
-    const exp = s.expectancy_r;
-    const pf = s.profit_factor_r;
+    const num = (v: unknown) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+    const exp = num(s.expectancy_r);
+    const pf = num(s.profit_factor_r);
     const pfTxt = pf >= 999 ? '∞' : pf.toFixed(2);
     const boxes = [
       box('Closed Trades', `${n}`, `${s.wins}W / ${s.losses}L · last ${days}d`),
       box(
         'Win Rate',
-        `${s.win_rate.toFixed(0)}%`,
-        `breakeven ~${s.breakeven_win_rate.toFixed(0)}%`,
+        `${num(s.win_rate).toFixed(0)}%`,
+        `breakeven ~${num(s.breakeven_win_rate).toFixed(0)}%`,
         s.win_rate >= s.breakeven_win_rate && n ? 'up' : 'down',
       ),
       box(
         'Expectancy',
         `${exp >= 0 ? '+' : ''}${exp.toFixed(2)}R`,
-        `avg win ${s.avg_win_r.toFixed(2)}R · avg loss ${s.avg_loss_r.toFixed(2)}R`,
+        `avg win ${num(s.avg_win_r).toFixed(2)}R · avg loss ${num(s.avg_loss_r).toFixed(2)}R`,
         exp >= 0 ? 'up' : 'down',
       ),
       box('Profit Factor (R)', pfTxt, 'gross win R / gross loss R', pf >= 1 ? 'up' : 'down'),
-      box('Winners ka MAE', `${s.avg_mae_r_winners.toFixed(2)}R`, 'SL ke kitna paas se jeete'),
-      box('Losers ka MFE', `${s.avg_mfe_r_losers.toFixed(2)}R`, 'haarne se pehle kitna profit dekha'),
+      box('Winners ka MAE', `${num(s.avg_mae_r_winners).toFixed(2)}R`, 'SL ke kitna paas se jeete'),
+      box('Losers ka MFE', `${num(s.avg_mfe_r_losers).toFixed(2)}R`, 'haarne se pehle kitna profit dekha'),
     ].join('');
 
     const diagChips =
-      Object.entries(s.diagnosis)
+      Object.entries(s.diagnosis ?? {})
         .map(
           ([k, v]) =>
             `<span class='pill ${k.startsWith('WIN') ? 'pill-ok' : k.startsWith('LOSS') ? 'pill-bad' : 'pill-muted'}'>${esc(k)} · ${v}</span> `,
         )
         .join('') || "<span class='dim'>No data yet</span>";
 
-    const ins = s.insights.map((x) => `<li style='margin:6px 0'>${esc(x)}</li>`).join('');
+    const ins = (s.insights ?? []).map((x) => `<li style='margin:6px 0'>${esc(x)}</li>`).join('');
 
     const recRows =
       this.recent(8)
         .map(
           (r) =>
-            `<tr><td class='mono'>${esc(r.trade_id.slice(-6))}</td><td>${esc(r.asset)}</td><td>${esc(r.direction)}</td>` +
+            `<tr><td class='mono'>${esc(String(r.trade_id ?? '').slice(-6))}</td><td>${esc(r.asset)}</td><td>${esc(r.direction)}</td>` +
             `<td class='${r.outcome === 'WIN' ? 'up' : 'down'}'>${esc(r.outcome)}</td>` +
-            `<td class='mono'>${r.mfe_r.toFixed(2)}R</td><td class='mono'>${r.mae_r.toFixed(2)}R</td>` +
-            `<td class='mono ${r.result_r >= 0 ? 'up' : 'down'}'>${r.result_r >= 0 ? '+' : ''}${r.result_r.toFixed(2)}R</td>` +
+            `<td class='mono'>${num(r.mfe_r).toFixed(2)}R</td><td class='mono'>${num(r.mae_r).toFixed(2)}R</td>` +
+            `<td class='mono ${num(r.result_r) >= 0 ? 'up' : 'down'}'>${num(r.result_r) >= 0 ? '+' : ''}${num(r.result_r).toFixed(2)}R</td>` +
             `<td class='reason-cell'>${esc(r.diagnosis)}</td></tr>`,
         )
         .join('') || "<tr><td colspan='8' class='dim'>Abhi koi closed trade nahi</td></tr>";
@@ -270,19 +271,19 @@ export class TradeAutopsy {
       this.openLive()
         .map(
           (o) =>
-            `<tr><td class='mono'>${esc(o.trade_id.slice(-6))}</td><td>${esc(o.asset)}</td><td>${esc(o.direction)}</td>` +
-            `<td class='mono'>${o.mfe_r.toFixed(2)}R</td><td class='mono'>${o.mae_r.toFixed(2)}R</td></tr>`,
+            `<tr><td class='mono'>${esc(String(o.trade_id ?? '').slice(-6))}</td><td>${esc(o.asset)}</td><td>${esc(o.direction)}</td>` +
+            `<td class='mono'>${num(o.mfe_r).toFixed(2)}R</td><td class='mono'>${num(o.mae_r).toFixed(2)}R</td></tr>`,
         )
         .join('') || "<tr><td colspan='5' class='dim'>Koi open trade nahi</td></tr>";
 
     const segRows = (bucket: Record<string, { n: number; win_rate: number; exp_r: number }>) => {
-      const items = Object.entries(bucket).sort((a, b) => a[1].exp_r - b[1].exp_r);
+      const items = Object.entries(bucket ?? {}).sort((a, b) => a[1].exp_r - b[1].exp_r);
       return (
         items
           .map(
             ([k, v]) =>
-              `<tr><td>${esc(k)}</td><td class='mono'>${v.n}</td><td class='mono'>${v.win_rate.toFixed(0)}%</td>` +
-              `<td class='mono ${v.exp_r >= 0 ? 'up' : 'down'}'>${v.exp_r >= 0 ? '+' : ''}${v.exp_r.toFixed(2)}R</td></tr>`,
+              `<tr><td>${esc(k)}</td><td class='mono'>${v.n}</td><td class='mono'>${num(v.win_rate).toFixed(0)}%</td>` +
+              `<td class='mono ${num(v.exp_r) >= 0 ? 'up' : 'down'}'>${num(v.exp_r) >= 0 ? '+' : ''}${num(v.exp_r).toFixed(2)}R</td></tr>`,
           )
           .join('') || "<tr><td colspan='4' class='dim'>No data yet</td></tr>"
       );

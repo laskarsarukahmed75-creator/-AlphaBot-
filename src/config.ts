@@ -162,4 +162,14 @@ export const Config = {
   AUTOPSY_MIN_SAMPLE: envInt('AUTOPSY_MIN_SAMPLE', 10),
   AUTOPSY_GAVE_BACK_R: envFloat('AUTOPSY_GAVE_BACK_R', 0.75),
   AUTOPSY_NO_FOLLOW_R: envFloat('AUTOPSY_NO_FOLLOW_R', 0.25),
+
+  TELEGRAM_BOT_TOKEN: (process.env.TELEGRAM_BOT_TOKEN ?? '').trim(),
+  TELEGRAM_CHAT_ID: (process.env.TELEGRAM_CHAT_ID ?? '').trim(),
+
+  ADMIN_EMAIL: (process.env.ADMIN_EMAIL ?? '').trim().toLowerCase(),
+  ADMIN_PASSWORD: process.env.ADMIN_PASSWORD ?? '',
+  RAZORPAY_KEY_ID: (process.env.RAZORPAY_KEY_ID ?? '').trim(),
+  RAZORPAY_KEY_SECRET: (process.env.RAZORPAY_KEY_SECRET ?? '').trim(),
+  RAZORPAY_WEBHOOK_SECRET: (process.env.RAZORPAY_WEBHOOK_SECRET ?? '').trim(),
+  SUBSCRIPTION_PRICE_INR: Math.max(1, envInt('SUBSCRIPTION_PRICE_INR', 999)),
 };
