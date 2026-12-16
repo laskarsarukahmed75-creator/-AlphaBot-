@@ -1,0 +1,24 @@
+{
+  "name": "alphabot-v11-pro",
+  "version": "11.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx server.ts",
+    "build": "tsc",
+    "start": "node dist/server.js",
+    "lint": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@types/ws": "^8.18.2",
+    "express": "^4.21.2",
+    "mongodb": "^7.10.0",
+    "tsx": "^4.19.2",
+    "ws": "^8.23.2"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2"
+  }
+}
