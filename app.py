@@ -323,19 +323,37 @@ def locked_sl(trade, level: int) -> float:
     return max(sl, new_sl) if buy else min(sl, new_sl)
 
 
-def trade_pnl(trade, exit_price: float, qty: float = None) -> Tuple[float, float]:
-    """(booked_pnl, total_pnl agar baaki qty exit_price par band ho). Slippage har hisse par ek baar."""
+def trade_pnl(trade, exit_price: float, qty: float = None, open_cost: bool = True) -> Tuple[float, float]:
+    """(booked_pnl, total_pnl agar baaki qty exit_price par band ho). Slippage har hisse par ek baar.
+
+    open_cost=True  -> REALIZED hisab (close / DB / Telegram): baaki qty par bhi slippage minus.
+    open_cost=False -> UNREALIZED hisab (dashboard / API): baaki khuli qty par sirf price move
+                       (BUY: current-entry, SELL: entry-current). Slippage tabhi katega jab trade
+                       sach mein band hoga, warna SELL mein price entry se neeche hone par bhi
+                       0.1% cost ki wajah se loss dikhta tha. Booked (TP) hissa hamesha net rehta hai.
+    """
     entry = float(trade.get('entry', 0) or 0)
     if qty is None:
         qty = float(trade.get('quantity', 0) or 0)
     sign = 1.0 if trade.get('direction', 'BUY') == 'BUY' else -1.0
     cost = abs(entry) * Config.SLIPPAGE_PCT
+    open_c = cost if open_cost else 0.0
     booked, remaining = 0.0, 1.0
     for hit, level, frac in (('tp1_hit', 1, TP1_BOOK_FRAC), ('tp2_hit', 2, TP2_BOOK_FRAC)):
         if trade.get(hit):
             booked += frac * qty * (sign * (tp_price(trade, level) - entry) - cost)
             remaining -= frac
-    return booked, booked + remaining * qty * (sign * (exit_price - entry) - cost)
+    return booked, booked + remaining * qty * (sign * (exit_price - entry) - open_c)
+
+
+def unrealized_pnl(trade, current_price: float) -> Tuple[float, float, float]:
+    """(booked_usd, unrealized_usd, unrealized_pct) - dashboard aur /api/state dono yahi use karte hain.
+    BUY: current > entry => +, SELL: current < entry => +."""
+    entry = float(trade.get('entry', 0) or 0)
+    qty = float(trade.get('quantity', 0) or 0)
+    booked, pnl = trade_pnl(trade, current_price, open_cost=False)
+    pct = (pnl / (entry * qty) * 100.0) if entry and qty else 0.0
+    return booked, pnl, pct
 
 
 # =====================================================================
@@ -5502,6 +5520,16 @@ def start_health_server(orchestrator):
             mem = orchestrator.memory.get_or_create_state() or {}
             with orchestrator.trade_lock:
                 trades = [dict(t) for t in orchestrator.active_trades.values()]
+            for _t in trades:
+                _cur = _to_float(
+                    orchestrator.asset_state.get(_t.get("asset", ""), {}).get("price"),
+                    _to_float(_t.get("entry"), 0.0),
+                )
+                _bk, _up, _upp = unrealized_pnl(_t, _cur)
+                _t["current_price"] = _cur
+                _t["booked_pnl_live"] = round(_bk, 4)
+                _t["unrealized_pnl"] = round(_up, 4)
+                _t["unrealized_pnl_pct"] = round(_upp, 4)
             mcb = orchestrator.is_mcb_tripped()
             dcb = orchestrator.is_daily_cb_active()
             wcb = orchestrator.is_weekly_cb_active()
@@ -5869,8 +5897,7 @@ def start_health_server(orchestrator):
                         )
                         direction = str(trade.get("direction") or "BUY")
                         qty = _to_float(trade.get("quantity"), 0.0)
-                        booked, pnl = trade_pnl(trade, curr)   # USD, close hone wale hisab jaisa
-                        pnl_pct = (pnl / (entry_px * qty) * 100.0) if entry_px and qty else 0.0
+                        booked, pnl, pnl_pct = unrealized_pnl(trade, curr)   # USD, gross mark-to-market
                         pnl_cls = "up" if pnl >= 0 else "down"
                         pnl_arrow = "▲" if pnl >= 0 else "▼"
                         dir_cls = "up" if direction == "BUY" else "down"
