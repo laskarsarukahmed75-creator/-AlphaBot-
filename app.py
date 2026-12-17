@@ -4717,10 +4717,10 @@ class AIOrchestrator:
                 if any(t['asset'] == asset for t in self.active_trades.values()):
                     return
 
-            mcb_active, _ = self._is_mcb_tripped()
-            daily_active, _ = self._is_daily_cb_active()
-            weekly_active, _ = self._is_weekly_cb_active()
-            if mcb_active or daily_active or weekly_active:
+        mcb_active, _ = self._is_mcb_tripped()
+        daily_active, _ = self._is_daily_cb_active()
+        weekly_active, _ = self._is_weekly_cb_active()
+        if mcb_active or daily_active or weekly_active:
             msg = "Circuit breaker active: fast-track paused"
             note_fn = getattr(self.impulse, "note", None)
             if callable(note_fn):
@@ -4731,7 +4731,7 @@ class AIOrchestrator:
             elif isinstance(getattr(self.impulse, "notes", None), dict):
                 self.impulse.notes[asset] = msg
             logger.info(f"[{asset}] {msg} (mcb={mcb_active}, daily={daily_active}, weekly={weekly_active})")
-                return
+            return
 
             dec = self.impulse.decide_entry(asset, price)
             if not dec:
