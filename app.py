@@ -195,6 +195,7 @@ class Config:
 
     ANCHOR_RETEST_TOLERANCE = 0.004
     ABSORPTION_MIN_SCORE = 35
+    CVD_ROC_MIN_NORM = float(os.getenv("CVD_ROC_MIN_NORM", "0.15"))
     ABSORPTION_EXIT_SCORE = 80
     REST_FALLBACK_INTERVAL = 30
     ATR_NOISE_MULTIPLIER = 0.30
@@ -403,6 +404,7 @@ class MongoDatabase:
             self.db.trades.create_index([("status", 1)])
             self.db.observations.create_index([("asset", 1), ("timestamp", -1)])
             self.db.cvd_state.create_index([("symbol", 1)], unique=True)
+            self.db.oi_history.create_index([("symbol", 1)], unique=True)
         except Exception:
             pass
 
@@ -509,6 +511,33 @@ class MongoDatabase:
             )
         except Exception:
             pass
+
+    def save_oi_history(self, symbol: str, points, src: str):
+        """points = [[ts, oi], ...] (latest 12). Restart ke baad OI warm-up skip karne ke liye."""
+        if self.db is None:
+            return
+        try:
+            self.db.oi_history.update_one(
+                {"symbol": symbol},
+                {"$set": {"symbol": symbol, "points": points, "src": src, "ts": int(time.time())}},
+                upsert=True
+            )
+        except Exception:
+            pass
+
+    def load_oi_history(self, symbol: str, max_age: int = 900):
+        """([(ts, oi), ...], src) - sirf max_age sec se taaza points; warna ([], None)."""
+        if self.db is None:
+            return [], None
+        try:
+            doc = self.db.oi_history.find_one({"symbol": symbol})
+            if doc:
+                cutoff = time.time() - max_age
+                pts = [(float(t), float(v)) for t, v in doc.get("points", []) if float(t) >= cutoff and float(v) > 0]
+                return pts, doc.get("src")
+        except Exception:
+            pass
+        return [], None
 
     def load_cvd_state(self, symbol: str) -> float:
         if self.db is None:
@@ -1093,6 +1122,10 @@ class BinanceFuturesStream:
         self._last_agg_trade_time = {s: 0.0 for s in self.symbols}
         self._last_spot_price = {s: None for s in self.symbols}
         self.oi_history = {s: deque(maxlen=12) for s in self.symbols}
+        self._oi_ts = {s: deque(maxlen=12) for s in self.symbols}      # oi_history ke saath timestamps
+        self._oi_src = {s: None for s in self.symbols}                 # "binance" / "bybit" (source badle to history reset)
+        self._oi_binance_blocked_until = 0.0
+        self._last_oi_warn = 0.0
         self.lock = threading.Lock()
         self.reconnect_count = 0
         self.thread = None
@@ -1139,6 +1172,23 @@ class BinanceFuturesStream:
                         logger.info(f"🔁 Restored CVD for {s}: {val:+.2f}")
                 except Exception as e:
                     logger.error(f"CVD restore error for {s}: {e}")
+
+        if self.mongo and getattr(self.mongo, "db", None) is not None:
+            for s in self.symbols:
+                try:
+                    pts, src = self.mongo.load_oi_history(s, max_age=900)
+                    if pts:
+                        with self.lock:
+                            self.oi_history[s].clear()
+                            self._oi_ts[s].clear()
+                            for t, v in pts[-12:]:
+                                self._oi_ts[s].append(t)
+                                self.oi_history[s].append(v)
+                            self._oi_src[s] = src
+                            self.data["open_interest"][s] = pts[-1][1]
+                        logger.info(f"🔁 Restored OI history for {s}: {len(pts)} pts ({src})")
+                except Exception as e:
+                    logger.error(f"OI history restore error for {s}: {e}")
 
         self.thread = threading.Thread(target=self._ws_loop, daemon=True)
         self.thread.start()
@@ -1320,6 +1370,41 @@ class BinanceFuturesStream:
                 elif px < prev_price:
                     self.data["cvd"][sym] -= dvol
 
+    def _fetch_oi_value(self, symbol):
+        """(oi, src). Binance futures pehle; block/fail ho to Bybit fallback (sirf % change chahiye)."""
+        now = time.time()
+        if now >= self._oi_binance_blocked_until:
+            try:
+                r = self.session.get("https://fapi.binance.com/fapi/v1/openInterest",
+                                     params={"symbol": symbol.upper()}, timeout=5)
+                if r.status_code == 200:
+                    payload = r.json()
+                    raw = payload.get("openInterest") if isinstance(payload, dict) else None
+                    if raw is not None:
+                        oi = self._safe_float(raw, 0.0)
+                        if oi > 0:
+                            return oi, "binance"
+                else:
+                    if r.status_code in (418, 429, 451, 403):
+                        self._oi_binance_blocked_until = now + 600   # 10 min baad dobara try
+                    if now - self._last_oi_warn > 300:
+                        self._last_oi_warn = now
+                        logger.warning(f"Binance futures OI HTTP {r.status_code} for {symbol} - Bybit fallback use hoga")
+            except Exception as e:
+                logger.debug(f"Futures OI poll skipped for {symbol}: {e}")
+        try:
+            r = self.session.get("https://api.bybit.com/v5/market/tickers",
+                                 params={"category": "linear", "symbol": symbol.upper()}, timeout=5)
+            if r.status_code == 200:
+                items = (r.json().get("result") or {}).get("list") or []
+                if items and items[0].get("openInterest") is not None:
+                    oi = self._safe_float(items[0]["openInterest"], 0.0)
+                    if oi > 0:
+                        return oi, "bybit"
+        except Exception as e:
+            logger.debug(f"Bybit OI fallback skipped for {symbol}: {e}")
+        return None, None
+
     def _fetch_oi_loop(self):
         while self.running and self.running_metrics:
             try:
@@ -1327,19 +1412,21 @@ class BinanceFuturesStream:
                     if not self.running or not self.running_metrics:
                         break
                     try:
-                        r = self.session.get(
-                            "https://fapi.binance.com/fapi/v1/openInterest",
-                            params={"symbol": symbol.upper()},
-                            timeout=5,
-                        )
-                        if r.status_code == 200:
-                            payload = r.json()
-                            raw_oi = payload.get("openInterest") if isinstance(payload, dict) else None
-                            if raw_oi is not None:
-                                oi = self._safe_float(raw_oi, 0.0)
-                                with self.lock:
-                                    self.data["open_interest"][symbol] = oi
-                                    self.oi_history[symbol].append(oi)
+                        oi, src = self._fetch_oi_value(symbol)
+                        if oi is None:
+                            continue
+                        with self.lock:
+                            if self._oi_src[symbol] not in (None, src):
+                                # alag source = alag unit/level; mix karne se jhootha OI jump banega
+                                self.oi_history[symbol].clear()
+                                self._oi_ts[symbol].clear()
+                            self._oi_src[symbol] = src
+                            self.data["open_interest"][symbol] = oi
+                            self.oi_history[symbol].append(oi)
+                            self._oi_ts[symbol].append(time.time())
+                            points = [[t, v] for t, v in zip(self._oi_ts[symbol], self.oi_history[symbol])]
+                        if self.mongo and getattr(self.mongo, "db", None) is not None:
+                            self.mongo.save_oi_history(symbol, points, src)
                     except Exception as e:
                         logger.debug(f"Futures OI poll skipped for {symbol}: {e}")
                 self._sleep_interruptible(30.0, check_metrics=True)
@@ -1873,6 +1960,44 @@ class CandleTopologyEngine:
     def get_completed(self, asset, tf):
         with self.lock:
             return [c for c in self.candles[tf][asset] if c.get("complete", False)]
+
+    def heal_gaps(self, asset, tf, min_interval=300):
+        """Candle gap dikhe to Binance REST se missing completed candles merge kar do (5 min throttle)."""
+        interval = {60: "1m", 300: "5m", 900: "15m", 3600: "1h", 14400: "4h"}.get(tf)
+        if not interval:
+            return
+        if not hasattr(self, "_heal_ts"):
+            self._heal_ts = {}
+        key = (asset, tf)
+        now = time.time()
+        if now - self._heal_ts.get(key, 0) < min_interval:
+            return
+        self._heal_ts[key] = now
+        try:
+            resp = requests.get("https://api.binance.com/api/v3/klines",
+                                params={"symbol": asset, "interval": interval, "limit": 300}, timeout=15)
+            if resp.status_code != 200:
+                return
+            fetched = {}
+            for d in resp.json()[:-1]:          # aakhri = forming candle
+                c = {"timestamp": d[0] // 1000, "open": float(d[1]), "high": float(d[2]),
+                     "low": float(d[3]), "close": float(d[4]), "volume": float(d[5]), "complete": True}
+                if DataValidator.validate_candle(c):
+                    fetched[c["timestamp"]] = c
+            if not fetched:
+                return
+            with self.lock:
+                cur = self.candles[tf][asset]
+                forming = [c for c in cur if not c.get("complete", False)]
+                merged = {c["timestamp"]: c for c in cur if c.get("complete", False)}
+                merged.update(fetched)          # REST wali exact candle ko prefer karo
+                out = [merged[k] for k in sorted(merged)][-Config.MAX_CANDLES:]
+                last_ts = out[-1]["timestamp"] if out else 0
+                out += [c for c in forming if c["timestamp"] > last_ts]
+                self.candles[tf][asset] = out
+            logger.info(f"Healed candle gaps for {asset} ({interval})")
+        except Exception as e:
+            logger.error(f"heal_gaps error {asset} {tf}: {e}")
 
     def detect_candle_patterns(self, asset, tf=900):
         with self.lock:
@@ -2725,12 +2850,20 @@ class InstitutionalSignalEngine:
 
         current_cvd = self.futures.get_cvd(asset.lower())
         self._cvd_history[asset].append(current_cvd)
-        if len(self._cvd_history[asset]) >= 5:
-            cvd_roc = self._cvd_history[asset][-1] - self._cvd_history[asset][-5]
+        cvd_hist = list(self._cvd_history[asset])
+        if len(cvd_hist) >= 5:
+            cvd_roc_raw = cvd_hist[-1] - cvd_hist[-5]
+            # Scale-free: raw RoC ko coin ke apne typical 4-step CVD move se divide karo.
+            # (CVD cumulative hai aur coin/uptime se scale badalta hai: BTC -878 vs SOL -68995)
+            steps = [abs(b - a) for a, b in zip(cvd_hist, cvd_hist[1:])]
+            typical = (sum(steps) / len(steps)) * 4.0 if steps else 0.0
+            cvd_roc = max(-5.0, min(5.0, cvd_roc_raw / typical)) if typical > 1e-9 else 0.0
         else:
+            cvd_roc_raw = 0.0
             cvd_roc = 0.0
+        cvd_min = float(getattr(Config, "CVD_ROC_MIN_NORM", 0.15))   # isse chhota = noise, bonus nahi
 
-        breakdown = {"Session": session_name, "CVDRoC": round(cvd_roc, 2)}
+        breakdown = {"Session": session_name, "CVDRoC": round(cvd_roc, 2), "CVDRoCRaw": round(cvd_roc_raw, 2)}
         with self.topology.lock:
             c15 = self.topology.get_completed(asset, 900)
             if len(c15) < 55:
@@ -2872,12 +3005,12 @@ class InstitutionalSignalEngine:
                 flow_score += 5
                 flow_reasons.append("VolExpansion")
 
-            if direction == "BUY" and cvd_roc > 0:
+            if direction == "BUY" and cvd_roc >= cvd_min:
                 flow_score += 5
-                flow_reasons.append(f"CVD_ROC+({cvd_roc:.1f})")
-            elif direction == "SELL" and cvd_roc < 0:
+                flow_reasons.append(f"CVD_ROC+({cvd_roc:.2f}x)")
+            elif direction == "SELL" and cvd_roc <= -cvd_min:
                 flow_score += 5
-                flow_reasons.append(f"CVD_ROC-({cvd_roc:.1f})")
+                flow_reasons.append(f"CVD_ROC-({cvd_roc:.2f}x)")
 
             if abs_meter.get("direction") == direction and abs_meter.get("score", 0) >= Config.ABSORPTION_MIN_SCORE:
                 flow_score += 4
@@ -3001,7 +3134,7 @@ class InstitutionalSignalEngine:
 
         p_tag = f" | Pat:{p_name}" if p_name and p_name != "NONE" else ""
         reason = (f"{session_name} {quad_code}{p_tag} | T:{trend_score} L:{loc_score} "
-                  f"F:{flow_score} S:{struct_score} | CVD-ROC:{cvd_roc:+.1f}")
+                  f"F:{flow_score} S:{struct_score} | CVD-ROC:{cvd_roc:+.2f}x (raw {cvd_roc_raw:+.0f})")
         return {
             "status": status, "direction": direction, "score": total_score,
             "reason": reason, "breakdown": breakdown, "patterns": patterns,

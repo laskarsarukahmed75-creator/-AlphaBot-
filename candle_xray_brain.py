@@ -92,7 +92,16 @@ def validate_candles(candles, tf, now=None):
     missing = sum(max(0, (int(b["timestamp"]) - int(a["timestamp"])) // tf - 1) for a, b in zip(tail, tail[1:]))
     if missing:
         issues.append("CANDLE_GAP")
-        fatal = fatal or missing > 3
+        # Gap ke baad ki latest contiguous candles hi rakho (purani history gap ke paar bekaar hai).
+        # Pehle yahan missing > 3 par fatal ho jata tha aur ~22 candles (1h me ~22 ghante) tak
+        # DATA_INVALID atka rehta tha. Ab short history ko caller ka WARMING_UP/INCOMPLETE_HISTORY
+        # guard sambhalta hai, aur gap heal_gaps() se REST se bhar diya jata hai.
+        cut = 0
+        for i in range(len(clean) - 1, 0, -1):
+            if int(clean[i]["timestamp"]) - int(clean[i - 1]["timestamp"]) != tf:
+                cut = i
+                break
+        clean = clean[cut:]
     return clean, sorted(set(issues)), fatal
 
 
@@ -1086,6 +1095,9 @@ class WickPatternBrain:
             c1h, bad1h, fatal1h = validate_candles(raw1h, 3600, now)
             c4h, _, fatal4h = validate_candles(raw4h, 14400, now)
             ctx["issues"] = sorted(set(bad15 + bad1h))
+            for _tf, _bad in ((900, bad15), (3600, bad1h)):
+                if "CANDLE_GAP" in _bad and hasattr(self.topology, "heal_gaps"):
+                    threading.Thread(target=self.topology.heal_gaps, args=(asset, _tf), daemon=True).start()
             if (raw15 and fatal15) or (raw1h and fatal1h):
                 self._count("data_blocks")
                 logger.warning("DATA_INVALID %s 15m=%s 1h=%s", asset, bad15, bad1h)
