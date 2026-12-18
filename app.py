@@ -41,7 +41,7 @@ import urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from collections import deque, defaultdict
 from datetime import datetime, timedelta
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait as futures_wait
 import pytz
 import websocket
 
@@ -93,7 +93,7 @@ except ImportError:
         HAS_XRAY_BRAIN = False
 
 try:
-    from pymongo import MongoClient, ASCENDING, DESCENDING
+    from pymongo import MongoClient, ASCENDING, DESCENDING, UpdateOne
     HAS_PYMONGO = True
 except ImportError:
     HAS_PYMONGO = False
@@ -135,6 +135,9 @@ class Config:
     RENDER_URL = os.getenv("RENDER_URL", "https://alphabot-76tj.onrender.com")
     DB_PATH = "trades_v10.db"
     MAX_CANDLES = 500
+    # Lambi history (live engines se alag store): live hone se pehle itne din ka 15m/1h/4h data
+    HISTORY_DAYS = int(os.getenv("HISTORY_DAYS", "90"))
+    HISTORY_TIMEOUT_SEC = int(os.getenv("HISTORY_TIMEOUT_SEC", "150"))   # itna wait, baaki background me
     BINANCE_FUTURES_WS_URL = "wss://fstream.binance.com/ws"
 
     IST = pytz.timezone('Asia/Kolkata')
@@ -391,7 +394,7 @@ _BYBIT_INTERVAL = {60: "1", 300: "5", 900: "15", 3600: "60", 14400: "240"}
 _kline_blocked_until = {}
 
 
-def fetch_klines_multi(asset, tf, limit=300):
+def fetch_klines_multi(asset, tf, limit=300, end_ms=None, only_src=None):
     """(candles, source). Sirf CLOSED candles (purani -> nayi). Pehle Binance endpoints, phir Bybit.
     Har failure status code ke saath log hota hai. Sab fail ho to ([], None)."""
     now = time.time()
@@ -402,10 +405,15 @@ def fetch_klines_multi(asset, tf, limit=300):
 
     for url in _KLINE_ENDPOINTS:
         host = url.split("/")[2]
+        if only_src == "bybit":
+            break
         if now < _kline_blocked_until.get(url, 0):
             continue
         try:
-            r = requests.get(url, params={"symbol": asset, "interval": interval, "limit": limit}, timeout=15)
+            _p = {"symbol": asset, "interval": interval, "limit": limit}
+            if end_ms:
+                _p["endTime"] = int(end_ms)
+            r = requests.get(url, params=_p, timeout=15)
         except Exception as e:
             logger.warning(f"Kline REST error ({host}) {asset} {interval}: {e}")
             continue
@@ -418,17 +426,22 @@ def fetch_klines_multi(asset, tf, limit=300):
                                 "close": float(d[4]), "volume": float(d[5]), "complete": True})
             if out:
                 return out, host
+            if end_ms:                      # peeche ke page me khali = history khatam
+                return [], host
         else:
             if r.status_code in (418, 429, 451, 403):
                 _kline_blocked_until[url] = now + 600
             logger.warning(f"Kline REST HTTP {r.status_code} ({host}) {asset} {interval}")
 
+    if only_src == "binance":
+        return [], None
     # Bybit: rate-limit par HTTP 200 + retCode != 0 + khali list aa sakti hai - isliye retCode check + retry
     for attempt in range(3):
         try:
-            r = requests.get("https://api.bybit.com/v5/market/kline",
-                             params={"category": "linear", "symbol": asset, "interval": _BYBIT_INTERVAL[tf],
-                                     "limit": limit}, timeout=15)
+            _bp = {"category": "linear", "symbol": asset, "interval": _BYBIT_INTERVAL[tf], "limit": limit}
+            if end_ms:
+                _bp["end"] = int(end_ms)
+            r = requests.get("https://api.bybit.com/v5/market/kline", params=_bp, timeout=15)
             if r.status_code != 200:
                 logger.warning(f"Kline REST HTTP {r.status_code} (bybit) {asset} {interval} (try {attempt + 1})")
                 if r.status_code in (403, 429):
@@ -450,12 +463,52 @@ def fetch_klines_multi(asset, tf, limit=300):
                                 "close": float(d[4]), "volume": float(d[5]), "complete": True})
             if out:
                 return out, "bybit"
+            if end_ms:                      # peeche ke page me khali = history khatam, retry bekaar
+                return [], "bybit"
             logger.warning(f"Bybit kline empty for {asset} {interval} (try {attempt + 1})")
             time.sleep(1.5 * (attempt + 1))
         except Exception as e:
             logger.warning(f"Kline REST error (bybit) {asset} {interval} (try {attempt + 1}): {e}")
             time.sleep(1.5 * (attempt + 1))
     return [], None
+
+
+def _src_name(host):
+    return "binance" if host and "binance" in host else (host or None)
+
+
+def fetch_klines_history(asset, tf, need, end_ms=None, stop_ts=None, only_src=None, page=1000):
+    """(candles, source). `end_ms` se peeche ki taraf page-by-page (1000/page) CLOSED candles.
+    stop_ts: jab sabse purani candle <= stop_ts ho jaye ruk jao (delta sync). only_src: "binance"/"bybit" -
+    series ka source mix na ho. Har candle par c["source"] laga hota hai."""
+    got_all, src = {}, None
+    for _ in range(need // page + 4):
+        got, s_ = fetch_klines_multi(asset, tf, page, end_ms, only_src)
+        if not got:
+            break
+        src = src or _src_name(s_)
+        for c in got:
+            got_all[c["timestamp"]] = c
+        if len(got_all) >= need:
+            break
+        oldest = got[0]["timestamp"]
+        if stop_ts is not None and oldest <= stop_ts:
+            break
+        new_end = oldest * 1000 - 1
+        if end_ms is not None and new_end >= end_ms:
+            break
+        end_ms = new_end
+        if len(got) < page * 0.5:          # exchange ke paas isse purani history nahi
+            break
+        time.sleep(0.3)                    # rate-limit se bachav
+    out = [got_all[k] for k in sorted(got_all)]
+    if stop_ts is None:
+        out = out[-need:]
+    else:
+        out = [c for c in out if c["timestamp"] >= stop_ts]
+    for c in out:
+        c["source"] = src
+    return out, src
 
 
 class MongoDatabase:
@@ -486,6 +539,10 @@ class MongoDatabase:
             self.db.observations.create_index([("asset", 1), ("timestamp", -1)])
             self.db.cvd_state.create_index([("symbol", 1)], unique=True)
             self.db.oi_history.create_index([("symbol", 1)], unique=True)
+        except Exception:
+            pass
+        try:
+            self.db.candle_history.create_index([("asset", 1), ("timeframe", 1), ("timestamp", 1)], unique=True)
         except Exception:
             pass
 
@@ -590,6 +647,47 @@ class MongoDatabase:
                 {"$set": {"symbol": symbol, "cvd": cvd_value, "ts": int(time.time())}},
                 upsert=True
             )
+        except Exception:
+            pass
+
+    # ---- Lambi candle history (delta sync) : collection `candle_history`, unique (asset, timeframe, timestamp) ----
+    def load_candle_history(self, asset, timeframe, since_ts):
+        """Sorted (purani->nayi) candles, timestamp >= since_ts. Har doc me 'source'. Mongo na ho to []."""
+        if self.db is None:
+            return []
+        try:
+            cur = (self.db.candle_history.find(
+                {"asset": asset, "timeframe": timeframe, "timestamp": {"$gte": int(since_ts)}}, {"_id": 0})
+                .sort("timestamp", 1))
+            return [{"timestamp": int(d["timestamp"]), "open": d["open"], "high": d["high"], "low": d["low"],
+                     "close": d["close"], "volume": d["volume"], "complete": True, "source": d.get("source")}
+                    for d in cur]
+        except Exception as e:
+            logger.warning(f"candle_history load error {asset} {timeframe}: {e}")
+            return []
+
+    def save_candle_history(self, asset, timeframe, candles):
+        """Upsert (naye + pichhli 2 candle ka correction). Chunks me bulk_write."""
+        if self.db is None or not candles:
+            return
+        try:
+            ops = [UpdateOne(
+                {"asset": asset, "timeframe": timeframe, "timestamp": c["timestamp"]},
+                {"$set": {"asset": asset, "timeframe": timeframe, "timestamp": c["timestamp"],
+                          "open": c["open"], "high": c["high"], "low": c["low"], "close": c["close"],
+                          "volume": c["volume"], "source": c.get("source")}},
+                upsert=True) for c in candles]
+            for i in range(0, len(ops), 1000):
+                self.db.candle_history.bulk_write(ops[i:i + 1000], ordered=False)
+        except Exception as e:
+            logger.warning(f"candle_history save error {asset} {timeframe}: {e}")
+
+    def prune_candle_history(self, asset, timeframe, before_ts):
+        if self.db is None:
+            return
+        try:
+            self.db.candle_history.delete_many(
+                {"asset": asset, "timeframe": timeframe, "timestamp": {"$lt": int(before_ts)}})
         except Exception:
             pass
 
@@ -1921,6 +2019,9 @@ class CandleTopologyEngine:
         self.last_tick_time = {asset: 0 for asset in Config.ASSETS}
         self.candle_just_closed = {tf: {asset: False for asset in Config.ASSETS} for tf in [60, 300, 900, 3600, 14400]}
         self.history = {asset: deque(maxlen=200) for asset in Config.ASSETS}
+        # Lambi history: live candles (MAX_CANDLES) se ALAG, sirf baseline/comparison ke liye
+        self.long_history = {tf: {asset: [] for asset in Config.ASSETS} for tf in (900, 3600, 14400)}
+        self.baseline = {asset: {} for asset in Config.ASSETS}
         self.volume_ma = {asset: 0.0 for asset in Config.ASSETS}
         self.high_volume_levels = {asset: [] for asset in Config.ASSETS}
 
@@ -2067,6 +2168,44 @@ class CandleTopologyEngine:
     def get_completed(self, asset, tf):
         with self.lock:
             return [c for c in self.candles[tf][asset] if c.get("complete", False)]
+
+    def compute_baseline(self, asset):
+        """Lambi history se 'normal kya hai' - abhi ki volatility/volume/range-position uske mukable kahan hai."""
+        def _pct_rank(vals, x):
+            return 100.0 * sum(1 for v in vals if v <= x) / len(vals) if vals else 0.0
+
+        def _median(v):
+            v = sorted(v)
+            return v[len(v) // 2] if v else 0.0
+
+        with self.lock:
+            h15 = list(self.long_history[900][asset])
+            h1h = list(self.long_history[3600][asset])
+            h4h = list(self.long_history[14400][asset])
+        if len(h15) < 200:
+            return {}
+        rng = [(c["high"] - c["low"]) / c["close"] * 100.0 for c in h15 if c["close"] > 0]
+        vol = [c["volume"] for c in h15]
+        # rolling 1-ghante (4 candle) average: single-candle noise se bachne ke liye
+        rng4 = [sum(rng[i - 4:i]) / 4.0 for i in range(4, len(rng) + 1)]
+        vol4 = [sum(vol[i - 4:i]) / 4.0 for i in range(4, len(vol) + 1)]
+        base = {
+            "days": round((h15[-1]["timestamp"] - h15[0]["timestamp"]) / 86400.0, 1),
+            "n15": len(h15), "n1h": len(h1h), "n4h": len(h4h),
+            "range_pct_median": round(_median(rng4), 3),
+            "range_pct_now": round(rng4[-1], 3),
+            "volatility_pctile": round(_pct_rank(rng4, rng4[-1]), 1),
+            "volume_vs_median": round(vol4[-1] / _median(vol4), 2) if _median(vol4) > 0 else 0.0,
+            "volume_pctile": round(_pct_rank(vol4, vol4[-1]), 1),
+        }
+        ref = h1h if len(h1h) >= 24 else h15
+        hi, lo, px = max(c["high"] for c in ref), min(c["low"] for c in ref), ref[-1]["close"]
+        base["range_pos_pct"] = round((px - lo) / (hi - lo) * 100.0, 1) if hi > lo else 50.0
+        if len(h1h) >= 24 * 30:
+            base["ret_30d_pct"] = round((px / h1h[-24 * 30]["close"] - 1.0) * 100.0, 2)
+        if h1h:
+            base["ret_total_pct"] = round((px / h1h[0]["close"] - 1.0) * 100.0, 2)
+        return base
 
     def heal_gaps(self, asset, tf, min_interval=300):
         """Candle gap dikhe to REST (Binance mirrors / Bybit) se missing completed candles merge kar do (5 min throttle)."""
@@ -5480,6 +5619,8 @@ class AIOrchestrator:
                        for asset in Config.ASSETS for tf in [60, 300, 900, 3600, 14400]]
             for _ in as_completed(futures):
                 pass
+        logger.info(f"📚 Lambi history load ho rahi hai ({Config.HISTORY_DAYS} din) - uske baad live...")
+        self._load_all_long_history()
         for asset in Config.ASSETS:
             self.topology.initialize_structure(asset)
             c15 = self.topology.get_completed(asset, 900)
@@ -5531,6 +5672,114 @@ class AIOrchestrator:
             logger.error(f"Mongo candles stale for {asset} ({interval}) "
                          f"(last {int((time.time() - last_ts) / 60)} min purani) - ignore")
         logger.error(f"No history for {asset} ({interval}); live ticks se build hoga (WARMING_UP rahega)")
+
+    def _load_long_history(self, asset, tf):
+        """Delta sync: Mongo se stored history + sirf bacha hua hissa REST se. Source sticky (mix nahi)."""
+        label = _BINANCE_INTERVAL[tf]
+        try:
+            now = time.time()
+            need = int(Config.HISTORY_DAYS * 86400 / tf)
+            window_start = int(now - Config.HISTORY_DAYS * 86400)
+            window_start -= window_start % tf
+
+            stored = self.mongo.load_candle_history(asset, tf, window_start)
+            series_src = stored[-1].get("source") if stored else None
+            stored = [c for c in stored if c.get("source") == series_src]      # sirf ek hi source ki series
+            merged = {c["timestamp"]: c for c in stored}
+            n_stored, new_candles, notes = len(merged), {}, []
+
+            def _fetch(**kw):
+                got, s_ = fetch_klines_history(asset, tf, only_src=series_src, **kw)
+                return got
+
+            if not merged:
+                got, s_ = fetch_klines_history(asset, tf, need)
+                series_src = s_
+                for c in got:
+                    new_candles[c["timestamp"]] = c
+                notes.append("full")
+            else:
+                last_ts, first_ts = max(merged), min(merged)
+                # 1) aage ka delta: last_ts se 2 candle pehle se ab tak
+                if last_ts + 2 * tf <= now:
+                    got = _fetch(need=int((now - last_ts) / tf) + 4, stop_ts=last_ts - 2 * tf)
+                    if got:
+                        for c in got:
+                            new_candles[c["timestamp"]] = c
+                        notes.append(f"delta+{len([c for c in got if c['timestamp'] > last_ts])}")
+                    else:
+                        notes.append(f"delta FAIL ({series_src}) - stored data last "
+                                     f"{int((now - last_ts) / 60)} min purana")
+                # 2) HISTORY_DAYS badhne par peeche ka hissa
+                if first_ts > window_start + 2 * tf:
+                    got = _fetch(need=int((first_ts - window_start) / tf) + 2, end_ms=first_ts * 1000 - 1)
+                    for c in got:
+                        new_candles[c["timestamp"]] = c
+                    if got:
+                        notes.append(f"back+{len(got)}")
+                # 3) bich ke gaps (outage) - sirf wahi tukde
+                allts = sorted(set(merged) | set(new_candles))
+                gaps = [(a_, b_) for a_, b_ in zip(allts, allts[1:]) if b_ - a_ > tf][:20]
+                healed = 0
+                for a_, b_ in gaps:
+                    got = _fetch(need=int((b_ - a_) / tf) + 2, end_ms=b_ * 1000 - 1, stop_ts=a_)
+                    for c in got:
+                        if c["timestamp"] not in merged:
+                            healed += 1
+                        new_candles[c["timestamp"]] = c
+                if gaps:
+                    notes.append(f"gaps {len(gaps)} (healed {healed} candles)")
+
+            merged.update(new_candles)
+            candles = [merged[k] for k in sorted(merged) if k >= window_start][-need:]
+            candles = [c for c in candles if DataValidator.validate_candle(c)]
+            if not candles:
+                logger.error(f"Long history FAILED for {asset} ({label})")
+                return
+            if new_candles:
+                for c in new_candles.values():
+                    c["source"] = series_src
+                self.mongo.save_candle_history(asset, tf, sorted(new_candles.values(), key=lambda x: x["timestamp"]))
+            self.mongo.prune_candle_history(asset, tf, window_start - 7 * 86400)
+            with self.topology.lock:
+                self.topology.long_history[tf][asset] = candles
+            logger.info(f"📚 Long history {asset} ({label}): {len(candles)} candles "
+                        f"[mongo {n_stored} + new {len(new_candles)}] src={series_src} {' | '.join(notes)}")
+            self._log_baseline(asset)
+        except Exception as e:
+            logger.error(f"Long history error {asset} {tf}: {e}")
+
+    def _log_baseline(self, asset):
+        # 15m + 1h dono aa jayein tab hi baseline nikalo (baad wala thread chalata hai)
+        with self.topology.lock:
+            ok = bool(self.topology.long_history[900][asset]) and bool(self.topology.long_history[3600][asset])
+        if not ok:
+            return
+        b = self.topology.compute_baseline(asset)
+        if not b:
+            return
+        key = (b["n15"], b["n1h"], b["n4h"])
+        if self.topology.baseline[asset] and (self.topology.baseline[asset]["n15"],
+                                              self.topology.baseline[asset]["n1h"],
+                                              self.topology.baseline[asset]["n4h"]) == key:
+            return                       # wahi data - dobara log nahi
+        self.topology.baseline[asset] = b
+        logger.info(
+            f"📊 Baseline {asset}: {b['days']}d ({b['n15']} x15m, {b['n1h']} x1h, {b['n4h']} x4h) | "
+            f"volatility now {b['range_pct_now']}% vs median {b['range_pct_median']}% (P{b['volatility_pctile']:.0f}) | "
+            f"volume {b['volume_vs_median']}x median (P{b['volume_pctile']:.0f}) | "
+            f"range pos {b['range_pos_pct']}% | ret_total {b.get('ret_total_pct', 'NA')}%")
+
+    def _load_all_long_history(self):
+        jobs = [(a, tf) for a in Config.ASSETS for tf in (3600, 14400, 900)]   # 15m sabse bada - aakhir me
+        ex = ThreadPoolExecutor(max_workers=3)
+        futs = [ex.submit(self._load_long_history, a, tf) for a, tf in jobs]
+        done, pending = futures_wait(futs, timeout=Config.HISTORY_TIMEOUT_SEC)
+        ex.shutdown(wait=False)       # jo bache wo background me chalte rahenge
+        if pending:
+            logger.warning(f"Long history: {len(pending)} job abhi baaki (background me chalenge)")
+        for a in Config.ASSETS:
+            self._log_baseline(a)
 
     def _on_price(self, asset, price, volume):
         if DataValidator.validate_price(price) and DataValidator.validate_volume(volume):
