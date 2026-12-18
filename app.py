@@ -98,31 +98,9 @@ try:
 except ImportError:
     HAS_PYMONGO = False
 
-# v13: Smart SL Brain - saara SL/TP yahin se (purana DynamicStopLoss / build_trade hata diya)
-from smart_sl import SmartSLBrain
-
-# v14: Trade Autopsy (sirf observe karta hai; import fail ho to bot chalta rahega)
-try:
-    from trade_autopsy import TradeAutopsy, parse_sl_from_logic
-    HAS_AUTOPSY = True
-except Exception as _ta_err:
-    TradeAutopsy, parse_sl_from_logic = None, None
-    HAS_AUTOPSY = False
-    print(f"[WARN] trade_autopsy import failed: {_ta_err}")
-
-# v12: Confluence gate (HTF + X-Ray + Volume Profile + CVD + OI). Import fail ho to bot crash nahi hota.
-try:
-    from confluence_gate import ConfluenceGate, HAS_VP, HAS_INST
-    HAS_CONFLUENCE = True
-except Exception as _cg_err:
-    ConfluenceGate = None
-    HAS_CONFLUENCE, HAS_VP, HAS_INST = False, False, False
-    print(f"[WARN] confluence_gate import failed: {_cg_err}")
-
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("AlphaBot-v11.0-PRO")
-logger.info(f"Modules loaded | HAS_MULTI_OI={HAS_MULTI_OI} | HAS_XRAY_BRAIN={HAS_XRAY_BRAIN} | "
-            f"HAS_CONFLUENCE={HAS_CONFLUENCE} | HAS_VP={HAS_VP} | HAS_INST={HAS_INST}")
+logger.info(f"Modules loaded | HAS_MULTI_OI={HAS_MULTI_OI} | HAS_XRAY_BRAIN={HAS_XRAY_BRAIN}")
 
 class Config:
     TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
@@ -147,7 +125,10 @@ class Config:
     SCORE_EXTREME = 75
 
     MIN_SCORE_FOR_SIGNAL = 54
-    # SL / TP ab smart_sl.py se (neeche "Smart SL" Config block dekho)
+    MIN_RR = 2.0
+    TP1_RR = 1.0
+    TP2_RR = 2.0
+    TP3_RR = 3.5
 
     MAX_SIGNALS_PER_DAY = 20
     ASSET_COOLDOWN_HOURS = 0.5
@@ -189,13 +170,14 @@ class Config:
     PENDING_VERIFICATION_CANDLES = 1
     VOLUME_DECAY_THRESHOLD = 0.55
     MAX_HOLD_TIME = 14400
+    TIME_DECAY_SECONDS = 3600
+    TIME_DECAY_THRESHOLD_PCT = 0.002
     HEALTH_EMERGENCY_THRESHOLD = 55
     TRADE_HEALTH_STALE_MINUTES = 25
     WS_HEALTH_CHECK_TIMEOUT = 1800
 
     ANCHOR_RETEST_TOLERANCE = 0.004
     ABSORPTION_MIN_SCORE = 35
-    CVD_ROC_MIN_NORM = float(os.getenv("CVD_ROC_MIN_NORM", "0.15"))
     ABSORPTION_EXIT_SCORE = 80
     REST_FALLBACK_INTERVAL = 30
     ATR_NOISE_MULTIPLIER = 0.30
@@ -232,6 +214,11 @@ class Config:
     IMPULSE_PULLBACK_MIN = 0.20
     IMPULSE_PULLBACK_MAX = 0.55
     IMPULSE_WINDOW_SECONDS = 4 * 3600
+    IMPULSE_TP3_RR = 4.0
+
+    # Stop-loss limits (ATR 15m ke multiple mein)
+    MIN_SL_ATR_MULT = 1.1
+    MAX_SL_ATR_MULT = 2.6
 
     # Runner trailing (TP1 ke baad profit ko chalne dena)
     TRAIL_ATR_MULT = 2.2
@@ -244,100 +231,6 @@ class Config:
     PENDING_OB_MAX = 2.5
 
     BACKTEST_WARMUP_BARS = 220
-
-    # ---------------- v12: Flow (CVD) / Confluence / Risk ----------------
-    BINANCE_FUTURES_WS_MARKET_URL = os.getenv("BINANCE_FUTURES_WS_MARKET_URL", "wss://fstream.binance.com/market")
-    CVD_FEED_STALE_SECONDS = float(os.getenv("CVD_FEED_STALE_SECONDS", "60"))
-    CVD_FEED_MAX_AGE_SECONDS = float(os.getenv("CVD_FEED_MAX_AGE_SECONDS", "120"))
-    CVD_REST_FALLBACK_AFTER_SECONDS = float(os.getenv("CVD_REST_FALLBACK_AFTER_SECONDS", "15"))
-    CVD_WINDOW_MINUTES = int(os.getenv("CVD_WINDOW_MINUTES", "15"))
-    CVD_DIV_MIN_PRICE_MOVE_PCT = float(os.getenv("CVD_DIV_MIN_PRICE_MOVE_PCT", "0.05"))
-    CVD_DIV_MIN_IMBALANCE = float(os.getenv("CVD_DIV_MIN_IMBALANCE", "0.03"))
-    CVD_CONFIRM_MIN_IMBALANCE = float(os.getenv("CVD_CONFIRM_MIN_IMBALANCE", "0.01"))
-    CVD_REQUIRED = os.getenv("CVD_REQUIRED", "true").lower() == "true"
-
-    CONFLUENCE_ENABLED = os.getenv("CONFLUENCE_ENABLED", "true").lower() == "true"
-    CONFLUENCE_FAIL_CLOSED = os.getenv("CONFLUENCE_FAIL_CLOSED", "true").lower() == "true"
-    CONFLUENCE_MIN_PASS = int(os.getenv("CONFLUENCE_MIN_PASS", "4"))
-    CONFLUENCE_REVERSAL_MIN_PASS = int(os.getenv("CONFLUENCE_REVERSAL_MIN_PASS", "3"))
-    HTF_MIN_EMA_SEP = float(os.getenv("HTF_MIN_EMA_SEP", "0.0005"))
-    CHOP_ADX_MIN = float(os.getenv("CHOP_ADX_MIN", "18"))
-    XRAY_MIN_CONVICTION = int(os.getenv("XRAY_MIN_CONVICTION", "40"))
-    VP_TOLERANCE = float(os.getenv("VP_TOLERANCE", "0.003"))
-    OI_MIN_CHANGE_PCT = float(os.getenv("OI_MIN_CHANGE_PCT", "0.01"))
-
-    MAX_OPEN_TRADES = int(os.getenv("MAX_OPEN_TRADES", "2"))
-    MAX_TRADES_PER_ASSET = int(os.getenv("MAX_TRADES_PER_ASSET", "1"))
-    FIXED_SL_ONLY = os.getenv("FIXED_SL_ONLY", "true").lower() == "true"
-    REVERSAL_EXIT_ENABLED = os.getenv("REVERSAL_EXIT_ENABLED", "true").lower() == "true"
-    REVERSAL_ALERT_COOLDOWN_SECONDS = int(os.getenv("REVERSAL_ALERT_COOLDOWN_SECONDS", "900"))
-
-    # ---------------- v13: Smart SL (smart_sl.py) - sab % mein ----------------
-    SL_MIN_PCT = float(os.getenv("SL_MIN_PCT", "0.40"))
-    SL_MAX_PCT = float(os.getenv("SL_MAX_PCT", "1.20"))
-    SL_WICK_BUFFER_ATR = float(os.getenv("SL_WICK_BUFFER_ATR", "0.20"))
-    SL_WICK_BUFFER_MIN_PCT = float(os.getenv("SL_WICK_BUFFER_MIN_PCT", "0.05"))
-    TP1_PCT = float(os.getenv("TP1_PCT", "1.00"))
-    TP2_PCT = float(os.getenv("TP2_PCT", "1.50"))
-    TP3_PCT = float(os.getenv("TP3_PCT", "3.00"))
-
-    # ---------------- Trailing TP/SL ladder (TP1 -> TP7) ----------------
-    TRAIL_SL_ENABLED = os.getenv("TRAIL_SL_ENABLED", "true").lower() == "true"
-    FINAL_TP_LEVEL = min(7, max(3, int(os.getenv("FINAL_TP_LEVEL", "7"))))   # is TP par trade band
-    TP_EXT_STEP_PCT = float(os.getenv("TP_EXT_STEP_PCT", "1.0"))             # TP3 ke baad har level ka gap (% of entry)
-    SL_FILL_AT_LEVEL = os.getenv("SL_FILL_AT_LEVEL", "true").lower() == "true"
-
-    # ---------------- v14: Trade Autopsy (trade_autopsy.py) ----------------
-    AUTOPSY_ENABLED = os.getenv("AUTOPSY_ENABLED", "true").lower() == "true"
-    AUTOPSY_DB_PATH = os.getenv("AUTOPSY_DB_PATH", "trade_autopsy.db")
-    AUTOPSY_POST_WINDOW_SEC = int(os.getenv("AUTOPSY_POST_WINDOW_SEC", "7200"))
-    AUTOPSY_MIN_SAMPLE = int(os.getenv("AUTOPSY_MIN_SAMPLE", "10"))
-    AUTOPSY_GAVE_BACK_R = float(os.getenv("AUTOPSY_GAVE_BACK_R", "0.75"))
-    AUTOPSY_NO_FOLLOW_R = float(os.getenv("AUTOPSY_NO_FOLLOW_R", "0.25"))
-
-# =====================================================================
-# TRADE MATH (close, TP booking aur dashboard sab isi se hisab karte hain)
-# =====================================================================
-TP1_BOOK_FRAC, TP2_BOOK_FRAC = 0.50, 0.30
-
-
-def tp_price(trade, level: int) -> float:
-    """TP1-TP3 signal wale; TP4+ TP3 se aage TP_EXT_STEP_PCT ke gap par."""
-    entry = float(trade['entry'])
-    if level <= 3:
-        return float(trade.get(f'tp{level}') or trade.get('tp') or entry)
-    sign = 1.0 if trade.get('direction', 'BUY') == 'BUY' else -1.0
-    return tp_price(trade, 3) + sign * (level - 3) * entry * Config.TP_EXT_STEP_PCT / 100.0
-
-
-def locked_sl(trade, level: int) -> float:
-    """TP1 -> entry + cost (safe lock), TP2 -> TP1, TP3 -> TP2 ... SL sirf profit ki taraf khisakta hai."""
-    sl = float(trade['sl'])
-    if not Config.TRAIL_SL_ENABLED or level < 1:
-        return sl
-    entry = float(trade['entry'])
-    buy = trade.get('direction', 'BUY') == 'BUY'
-    if level == 1:
-        new_sl = entry * (1 + Config.SLIPPAGE_PCT) if buy else entry * (1 - Config.SLIPPAGE_PCT)
-    else:
-        new_sl = tp_price(trade, level - 1)
-    return max(sl, new_sl) if buy else min(sl, new_sl)
-
-
-def trade_pnl(trade, exit_price: float, qty: float = None) -> Tuple[float, float]:
-    """(booked_pnl, total_pnl agar baaki qty exit_price par band ho). Slippage har hisse par ek baar."""
-    entry = float(trade.get('entry', 0) or 0)
-    if qty is None:
-        qty = float(trade.get('quantity', 0) or 0)
-    sign = 1.0 if trade.get('direction', 'BUY') == 'BUY' else -1.0
-    cost = abs(entry) * Config.SLIPPAGE_PCT
-    booked, remaining = 0.0, 1.0
-    for hit, level, frac in (('tp1_hit', 1, TP1_BOOK_FRAC), ('tp2_hit', 2, TP2_BOOK_FRAC)):
-        if trade.get(hit):
-            booked += frac * qty * (sign * (tp_price(trade, level) - entry) - cost)
-            remaining -= frac
-    return booked, booked + remaining * qty * (sign * (exit_price - entry) - cost)
-
 
 # =====================================================================
 # DATA VALIDATION
@@ -404,7 +297,6 @@ class MongoDatabase:
             self.db.trades.create_index([("status", 1)])
             self.db.observations.create_index([("asset", 1), ("timestamp", -1)])
             self.db.cvd_state.create_index([("symbol", 1)], unique=True)
-            self.db.oi_history.create_index([("symbol", 1)], unique=True)
         except Exception:
             pass
 
@@ -464,26 +356,6 @@ class MongoDatabase:
         except Exception:
             pass
 
-    def get_gross_pnl(self):
-        """(gross_profit, gross_loss) poori Mongo history se; data na ho to None."""
-        if self.db is None:
-            return None
-        try:
-            gp = gl = 0.0
-            found = False
-            for t in self.db.trades.find({}, {"_id": 0, "status": 1, "pnl": 1, "booked_pnl": 1}):
-                v = t.get("pnl") if t.get("status") == "closed" else t.get("booked_pnl")
-                if not v:
-                    continue
-                found = True
-                if v > 0:
-                    gp += float(v)
-                else:
-                    gl += abs(float(v))
-            return (gp, gl) if found else None
-        except Exception:
-            return None
-
     def get_open_trades(self):
         if self.db is None:
             return []
@@ -511,33 +383,6 @@ class MongoDatabase:
             )
         except Exception:
             pass
-
-    def save_oi_history(self, symbol: str, points, src: str):
-        """points = [[ts, oi], ...] (latest 12). Restart ke baad OI warm-up skip karne ke liye."""
-        if self.db is None:
-            return
-        try:
-            self.db.oi_history.update_one(
-                {"symbol": symbol},
-                {"$set": {"symbol": symbol, "points": points, "src": src, "ts": int(time.time())}},
-                upsert=True
-            )
-        except Exception:
-            pass
-
-    def load_oi_history(self, symbol: str, max_age: int = 900):
-        """([(ts, oi), ...], src) - sirf max_age sec se taaza points; warna ([], None)."""
-        if self.db is None:
-            return [], None
-        try:
-            doc = self.db.oi_history.find_one({"symbol": symbol})
-            if doc:
-                cutoff = time.time() - max_age
-                pts = [(float(t), float(v)) for t, v in doc.get("points", []) if float(t) >= cutoff and float(v) > 0]
-                return pts, doc.get("src")
-        except Exception:
-            pass
-        return [], None
 
     def load_cvd_state(self, symbol: str) -> float:
         if self.db is None:
@@ -597,9 +442,7 @@ class TradeDatabase:
                 "ALTER TABLE trades ADD COLUMN tp1_hit INTEGER DEFAULT 0",
                 "ALTER TABLE trades ADD COLUMN tp2_hit INTEGER DEFAULT 0",
                 "ALTER TABLE trades ADD COLUMN quantity REAL DEFAULT 0.0",
-                "ALTER TABLE trades ADD COLUMN risk_usd REAL DEFAULT 0.0",
-                "ALTER TABLE trades ADD COLUMN tp_level INTEGER DEFAULT 0",
-                "ALTER TABLE trades ADD COLUMN booked_pnl REAL DEFAULT 0.0"
+                "ALTER TABLE trades ADD COLUMN risk_usd REAL DEFAULT 0.0"
             ]:
                 try:
                     cur.execute(col_sql)
@@ -794,15 +637,8 @@ class TradeDatabase:
             gross_profit = cur.fetchone()[0] or 0.0
             cur.execute("SELECT SUM(pnl) FROM trades WHERE status='closed' AND pnl < 0")
             gross_loss = abs(cur.fetchone()[0] or 0.0)
-            # Open trades ka TP1/TP2 par book ho chuka profit/loss
-            cur.execute("SELECT SUM(booked_pnl) FROM trades WHERE status='open' AND booked_pnl > 0")
-            open_profit = cur.fetchone()[0] or 0.0
-            cur.execute("SELECT SUM(booked_pnl) FROM trades WHERE status='open' AND booked_pnl < 0")
-            open_loss = abs(cur.fetchone()[0] or 0.0)
-            gross_profit += open_profit
-            gross_loss += open_loss
 
-            if total == 0 and not (open_profit or open_loss):
+            if total == 0:
                 fb = mem_fallback or {}
                 fb_closed = int(fb.get("total_trades_closed", 0) or 0)
                 fb_wins = int(fb.get("total_wins", 0) or 0)
@@ -815,7 +651,6 @@ class TradeDatabase:
                     "win_rate": fb_wr,
                     "profit_factor": 0.0,
                     "total_pnl": float(fb.get("total_pnl", 0.0)),
-                    "gross_profit": 0.0, "gross_loss": 0.0,
                     "note": "No closed trades yet in SQLite; using memory counters only."
                 }
 
@@ -828,9 +663,7 @@ class TradeDatabase:
                 "losing_trades": total - wins,
                 "win_rate": win_rate,
                 "profit_factor": profit_factor,
-                "total_pnl": total_pnl,
-                "gross_profit": gross_profit,
-                "gross_loss": gross_loss
+                "total_pnl": total_pnl
             }
         finally:
             cur.close()
@@ -1122,24 +955,11 @@ class BinanceFuturesStream:
         self._last_agg_trade_time = {s: 0.0 for s in self.symbols}
         self._last_spot_price = {s: None for s in self.symbols}
         self.oi_history = {s: deque(maxlen=12) for s in self.symbols}
-        self._oi_ts = {s: deque(maxlen=12) for s in self.symbols}      # oi_history ke saath timestamps
-        self._oi_src = {s: None for s in self.symbols}                 # "binance" / "bybit" (source badle to history reset)
-        self._oi_binance_blocked_until = 0.0
-        self._last_oi_warn = 0.0
         self.lock = threading.Lock()
         self.reconnect_count = 0
         self.thread = None
         self.last_ping = time.time()
         self.running_metrics = False
-        # v12: live taker-flow state (CVD = 0 fix) - WS aur REST dono isi mein bharte hain
-        self.flow_totals = {s: {"buy": 0.0, "sell": 0.0, "trades": 0} for s in self.symbols}
-        self.flow_bars = {s: deque(maxlen=720) for s in self.symbols}   # 1-minute bars (~12h)
-        self._last_agg_id = {s: None for s in self.symbols}
-        self._last_ws_agg_time = {s: 0.0 for s in self.symbols}
-        self._started_at = time.time()
-        self._last_stale_log = 0.0
-        self._last_forced_reconnect = 0.0
-        self._rest_applied = 0
 
     def _sleep_interruptible(self, total_seconds: float, check_metrics: bool = False):
         deadline = time.monotonic() + max(0.0, float(total_seconds))
@@ -1173,30 +993,12 @@ class BinanceFuturesStream:
                 except Exception as e:
                     logger.error(f"CVD restore error for {s}: {e}")
 
-        if self.mongo and getattr(self.mongo, "db", None) is not None:
-            for s in self.symbols:
-                try:
-                    pts, src = self.mongo.load_oi_history(s, max_age=900)
-                    if pts:
-                        with self.lock:
-                            self.oi_history[s].clear()
-                            self._oi_ts[s].clear()
-                            for t, v in pts[-12:]:
-                                self._oi_ts[s].append(t)
-                                self.oi_history[s].append(v)
-                            self._oi_src[s] = src
-                            self.data["open_interest"][s] = pts[-1][1]
-                        logger.info(f"🔁 Restored OI history for {s}: {len(pts)} pts ({src})")
-                except Exception as e:
-                    logger.error(f"OI history restore error for {s}: {e}")
-
         self.thread = threading.Thread(target=self._ws_loop, daemon=True)
         self.thread.start()
         threading.Thread(target=self._health_check, daemon=True).start()
         threading.Thread(target=self._fetch_oi_loop, daemon=True).start()
         threading.Thread(target=self._fetch_metrics_loop, daemon=True).start()
         threading.Thread(target=self._cvd_persist_loop, daemon=True).start()
-        threading.Thread(target=self._rest_agg_fallback_loop, daemon=True).start()
 
     def stop(self):
         self.running = False
@@ -1210,143 +1012,6 @@ class BinanceFuturesStream:
             self.session.close()
         except Exception:
             pass
-
-    # ---------------- v12: LIVE TAKER FLOW (CVD FIX) ----------------
-    def _apply_agg_trade(self, sym_l, price, qty, is_buyer_maker, ts_ms=None, agg_id=None, source="ws") -> bool:
-        """WS aur REST dono yahin se CVD update karte hain.
-        Binance aggTrade: m=True => buyer maker => aggressor SELL (taker sell); m=False => taker BUY.
-        delta = taker_buy_vol - taker_sell_vol. Har trade (tick) par cumulative CVD + 1-minute bar update."""
-        if sym_l not in self.data["cvd"] or qty <= 0.0:
-            return False
-        now = time.time()
-        ts = (float(ts_ms) / 1000.0) if ts_ms else now
-        buy = 0.0 if is_buyer_maker else qty
-        sell = qty if is_buyer_maker else 0.0
-        with self.lock:
-            if agg_id is not None:
-                try:
-                    aid = int(agg_id)
-                except (TypeError, ValueError):
-                    aid = None
-                if aid is not None:
-                    last_id = self._last_agg_id.get(sym_l)
-                    if last_id is not None and aid <= last_id:
-                        return False          # duplicate (WS + REST overlap)
-                    self._last_agg_id[sym_l] = aid
-            self.data["cvd"][sym_l] = self._safe_float(self.data["cvd"].get(sym_l), 0.0) + (buy - sell)
-            if price > 0.0:
-                self.data["last_trade"][sym_l] = price
-            self._last_agg_trade_time[sym_l] = now
-            if source == "ws":
-                self._last_ws_agg_time[sym_l] = now
-            tot = self.flow_totals[sym_l]
-            tot["buy"] += buy
-            tot["sell"] += sell
-            tot["trades"] += 1
-            minute = int(ts // 60) * 60
-            bars = self.flow_bars[sym_l]
-            if not bars or minute > bars[-1]["t"]:
-                bars.append({"t": minute, "buy": 0.0, "sell": 0.0, "o": price, "h": price, "l": price, "c": price})
-            bar = bars[-1]
-            bar["buy"] += buy
-            bar["sell"] += sell
-            if price > 0.0:
-                bar["c"] = price
-                bar["h"] = max(bar["h"], price)
-                bar["l"] = min(bar["l"], price)
-        return True
-
-    def get_flow_window(self, symbol, minutes: int = 15) -> dict:
-        """Pichhle N minute ka taker buy/sell, delta, imbalance (-1..+1) aur futures price change %."""
-        sym = str(symbol).lower()
-        cutoff = (int(time.time() // 60) * 60) - (max(1, int(minutes)) - 1) * 60
-        with self.lock:
-            bars = [dict(b) for b in self.flow_bars.get(sym, []) if b["t"] >= cutoff]
-        buy = sum(b["buy"] for b in bars)
-        sell = sum(b["sell"] for b in bars)
-        total = buy + sell
-        p0 = bars[0]["o"] if bars else 0.0
-        p1 = bars[-1]["c"] if bars else 0.0
-        chg = ((p1 - p0) / p0 * 100.0) if p0 > 0 else 0.0
-        return {"buy": buy, "sell": sell, "delta": buy - sell, "total": total,
-                "imbalance": ((buy - sell) / total) if total > 0 else 0.0,
-                "price_start": p0, "price_end": p1, "price_chg_pct": chg, "bars": len(bars)}
-
-    def get_cvd_divergence(self, symbol, minutes: int = 15,
-                           min_price_move_pct: float = 0.05, min_imbalance: float = 0.03) -> str:
-        """Price UP + CVD DOWN = BEARISH_TRAP | Price DOWN + CVD UP = BULLISH_ABSORPTION | warna NONE."""
-        w = self.get_flow_window(symbol, minutes)
-        if w["bars"] < 3 or w["total"] <= 0.0:
-            return "NONE"
-        if w["price_chg_pct"] >= min_price_move_pct and w["imbalance"] <= -min_imbalance:
-            return "BEARISH_TRAP"
-        if w["price_chg_pct"] <= -min_price_move_pct and w["imbalance"] >= min_imbalance:
-            return "BULLISH_ABSORPTION"
-        return "NONE"
-
-    def cvd_feed_age(self, symbol) -> float:
-        """Last real aggTrade (WS ya REST) ko kitne second hue. Kabhi nahi aaya to inf."""
-        t = self._last_agg_trade_time.get(str(symbol).lower(), 0.0)
-        return (time.time() - t) if t > 0 else float("inf")
-
-    def _aggtrade_watchdog(self):
-        """Ping/pong zinda hote hue bhi aggTrade band ho sakta hai (Binance /market migration) - alag se pakdo."""
-        now = time.time()
-        if now - self._started_at < Config.CVD_FEED_STALE_SECONDS:
-            return
-        stale = [s for s in self.symbols if (now - self._last_ws_agg_time.get(s, 0.0)) > Config.CVD_FEED_STALE_SECONDS]
-        if not stale:
-            return
-        if now - self._last_stale_log > 300:
-            self._last_stale_log = now
-            logger.error(f"🚨 Futures aggTrade silent >{int(Config.CVD_FEED_STALE_SECONDS)}s for {stale} | "
-                         f"WS base={Config.BINANCE_FUTURES_WS_MARKET_URL} | REST fallback applied={self._rest_applied}")
-        if len(stale) == len(self.symbols) and now - self._last_forced_reconnect > 120:
-            self._last_forced_reconnect = now
-            if self.ws:
-                try:
-                    self.ws.close()
-                except Exception:
-                    pass
-
-    def _rest_agg_fallback_loop(self):
-        """WS aggTrade chup ho jaye to REST /fapi/v1/aggTrades se wahi taker flow (m flag ke saath) bharo."""
-        while self.running:
-            self._sleep_interruptible(3.0)
-            if not self.running:
-                break
-            for sym in self.symbols:
-                try:
-                    now = time.time()
-                    if now - self._last_ws_agg_time.get(sym, 0.0) < Config.CVD_REST_FALLBACK_AFTER_SECONDS:
-                        continue
-                    for _page in range(3):
-                        params = {"symbol": sym.upper(), "limit": 1000}
-                        with self.lock:
-                            last_id = self._last_agg_id.get(sym)
-                        if last_id is not None:
-                            params["fromId"] = last_id + 1
-                        r = self.session.get("https://fapi.binance.com/fapi/v1/aggTrades", params=params, timeout=5)
-                        if r.status_code != 200:
-                            logger.debug(f"REST aggTrades {sym} HTTP {r.status_code}")
-                            break
-                        rows = r.json()
-                        if not isinstance(rows, list) or not rows:
-                            break
-                        applied = 0
-                        for t in rows:
-                            ts = t.get("T")
-                            if last_id is None and ts and (now - float(ts) / 1000.0) > 60.0:
-                                continue      # pehli baar: purani history mat bharo
-                            if self._apply_agg_trade(sym, self._safe_float(t.get("p"), 0.0),
-                                                     self._safe_float(t.get("q"), 0.0), bool(t.get("m", False)),
-                                                     ts, t.get("a"), "rest"):
-                                applied += 1
-                        self._rest_applied += applied
-                        if len(rows) < 1000:
-                            break
-                except Exception as e:
-                    logger.debug(f"REST agg fallback error {sym}: {e}")
 
     def record_spot_delta(self, symbol: str, price: float, delta_vol: float):
         """Real spot price movement & volume fallback when futures aggTrade is quiet."""
@@ -1370,41 +1035,6 @@ class BinanceFuturesStream:
                 elif px < prev_price:
                     self.data["cvd"][sym] -= dvol
 
-    def _fetch_oi_value(self, symbol):
-        """(oi, src). Binance futures pehle; block/fail ho to Bybit fallback (sirf % change chahiye)."""
-        now = time.time()
-        if now >= self._oi_binance_blocked_until:
-            try:
-                r = self.session.get("https://fapi.binance.com/fapi/v1/openInterest",
-                                     params={"symbol": symbol.upper()}, timeout=5)
-                if r.status_code == 200:
-                    payload = r.json()
-                    raw = payload.get("openInterest") if isinstance(payload, dict) else None
-                    if raw is not None:
-                        oi = self._safe_float(raw, 0.0)
-                        if oi > 0:
-                            return oi, "binance"
-                else:
-                    if r.status_code in (418, 429, 451, 403):
-                        self._oi_binance_blocked_until = now + 600   # 10 min baad dobara try
-                    if now - self._last_oi_warn > 300:
-                        self._last_oi_warn = now
-                        logger.warning(f"Binance futures OI HTTP {r.status_code} for {symbol} - Bybit fallback use hoga")
-            except Exception as e:
-                logger.debug(f"Futures OI poll skipped for {symbol}: {e}")
-        try:
-            r = self.session.get("https://api.bybit.com/v5/market/tickers",
-                                 params={"category": "linear", "symbol": symbol.upper()}, timeout=5)
-            if r.status_code == 200:
-                items = (r.json().get("result") or {}).get("list") or []
-                if items and items[0].get("openInterest") is not None:
-                    oi = self._safe_float(items[0]["openInterest"], 0.0)
-                    if oi > 0:
-                        return oi, "bybit"
-        except Exception as e:
-            logger.debug(f"Bybit OI fallback skipped for {symbol}: {e}")
-        return None, None
-
     def _fetch_oi_loop(self):
         while self.running and self.running_metrics:
             try:
@@ -1412,21 +1042,19 @@ class BinanceFuturesStream:
                     if not self.running or not self.running_metrics:
                         break
                     try:
-                        oi, src = self._fetch_oi_value(symbol)
-                        if oi is None:
-                            continue
-                        with self.lock:
-                            if self._oi_src[symbol] not in (None, src):
-                                # alag source = alag unit/level; mix karne se jhootha OI jump banega
-                                self.oi_history[symbol].clear()
-                                self._oi_ts[symbol].clear()
-                            self._oi_src[symbol] = src
-                            self.data["open_interest"][symbol] = oi
-                            self.oi_history[symbol].append(oi)
-                            self._oi_ts[symbol].append(time.time())
-                            points = [[t, v] for t, v in zip(self._oi_ts[symbol], self.oi_history[symbol])]
-                        if self.mongo and getattr(self.mongo, "db", None) is not None:
-                            self.mongo.save_oi_history(symbol, points, src)
+                        r = self.session.get(
+                            "https://fapi.binance.com/fapi/v1/openInterest",
+                            params={"symbol": symbol.upper()},
+                            timeout=5,
+                        )
+                        if r.status_code == 200:
+                            payload = r.json()
+                            raw_oi = payload.get("openInterest") if isinstance(payload, dict) else None
+                            if raw_oi is not None:
+                                oi = self._safe_float(raw_oi, 0.0)
+                                with self.lock:
+                                    self.data["open_interest"][symbol] = oi
+                                    self.oi_history[symbol].append(oi)
                     except Exception as e:
                         logger.debug(f"Futures OI poll skipped for {symbol}: {e}")
                 self._sleep_interruptible(30.0, check_metrics=True)
@@ -1512,9 +1140,7 @@ class BinanceFuturesStream:
                 streams = []
                 for s in self.symbols:
                     streams.extend([f"{s}@aggTrade", f"{s}@forceOrder"])
-                # v12 FIX: Binance legacy /stream URL ab aggTrade/forceOrder push nahi karta (2026-04-23 ke baad).
-                # Market streams ke liye /market/stream use karna zaroori hai.
-                ws_url = f"{Config.BINANCE_FUTURES_WS_MARKET_URL}/stream?streams={'/'.join(streams)}"
+                ws_url = f"wss://fstream.binance.com/stream?streams={'/'.join(streams)}"
                 self.ws = websocket.WebSocketApp(
                     ws_url,
                     on_open=self._on_open,
@@ -1525,8 +1151,6 @@ class BinanceFuturesStream:
                     on_pong=self._on_pong,
                 )
                 self.ws.run_forever(ping_interval=20, ping_timeout=10)
-                # v12: run_forever clean return par bhi backoff (pehle tight reconnect loop banta tha)
-                self._sleep_interruptible(min(30.0, 2.0 ** min(max(self.reconnect_count, 1), 5)))
             except Exception as e:
                 logger.error(f"Futures WS Loop Error: {e}")
                 self.reconnect_count += 1
@@ -1567,8 +1191,12 @@ class BinanceFuturesStream:
                     qty = self._safe_float(data.get("q"), 0.0)
                     is_buyer_maker = bool(data.get("m", False))
                     sym_l = str(symbol).lower()
-                    # v12: single entry point - cumulative CVD + per-minute taker buy/sell bars
-                    self._apply_agg_trade(sym_l, price, qty, is_buyer_maker, data.get("T"), data.get("a"), "ws")
+                    delta = -qty if is_buyer_maker else qty
+                    with self.lock:
+                        self.data["cvd"][sym_l] = self._safe_float(self.data["cvd"].get(sym_l), 0.0) + delta
+                        if price > 0.0:
+                            self.data["last_trade"][sym_l] = price
+                        self._last_agg_trade_time[sym_l] = now
         except Exception as e:
             logger.debug(f"Futures WS message parse error: {e}")
 
@@ -1604,10 +1232,6 @@ class BinanceFuturesStream:
                         pass
                 with self.lock:
                     self.reconnect_count += 1
-            try:
-                self._aggtrade_watchdog()
-            except Exception as e:
-                logger.debug(f"aggTrade watchdog error: {e}")
 
     def get_open_interest(self, symbol):
         with self.lock:
@@ -1960,44 +1584,6 @@ class CandleTopologyEngine:
     def get_completed(self, asset, tf):
         with self.lock:
             return [c for c in self.candles[tf][asset] if c.get("complete", False)]
-
-    def heal_gaps(self, asset, tf, min_interval=300):
-        """Candle gap dikhe to Binance REST se missing completed candles merge kar do (5 min throttle)."""
-        interval = {60: "1m", 300: "5m", 900: "15m", 3600: "1h", 14400: "4h"}.get(tf)
-        if not interval:
-            return
-        if not hasattr(self, "_heal_ts"):
-            self._heal_ts = {}
-        key = (asset, tf)
-        now = time.time()
-        if now - self._heal_ts.get(key, 0) < min_interval:
-            return
-        self._heal_ts[key] = now
-        try:
-            resp = requests.get("https://api.binance.com/api/v3/klines",
-                                params={"symbol": asset, "interval": interval, "limit": 300}, timeout=15)
-            if resp.status_code != 200:
-                return
-            fetched = {}
-            for d in resp.json()[:-1]:          # aakhri = forming candle
-                c = {"timestamp": d[0] // 1000, "open": float(d[1]), "high": float(d[2]),
-                     "low": float(d[3]), "close": float(d[4]), "volume": float(d[5]), "complete": True}
-                if DataValidator.validate_candle(c):
-                    fetched[c["timestamp"]] = c
-            if not fetched:
-                return
-            with self.lock:
-                cur = self.candles[tf][asset]
-                forming = [c for c in cur if not c.get("complete", False)]
-                merged = {c["timestamp"]: c for c in cur if c.get("complete", False)}
-                merged.update(fetched)          # REST wali exact candle ko prefer karo
-                out = [merged[k] for k in sorted(merged)][-Config.MAX_CANDLES:]
-                last_ts = out[-1]["timestamp"] if out else 0
-                out += [c for c in forming if c["timestamp"] > last_ts]
-                self.candles[tf][asset] = out
-            logger.info(f"Healed candle gaps for {asset} ({interval})")
-        except Exception as e:
-            logger.error(f"heal_gaps error {asset} {tf}: {e}")
 
     def detect_candle_patterns(self, asset, tf=900):
         with self.lock:
@@ -2850,20 +2436,12 @@ class InstitutionalSignalEngine:
 
         current_cvd = self.futures.get_cvd(asset.lower())
         self._cvd_history[asset].append(current_cvd)
-        cvd_hist = list(self._cvd_history[asset])
-        if len(cvd_hist) >= 5:
-            cvd_roc_raw = cvd_hist[-1] - cvd_hist[-5]
-            # Scale-free: raw RoC ko coin ke apne typical 4-step CVD move se divide karo.
-            # (CVD cumulative hai aur coin/uptime se scale badalta hai: BTC -878 vs SOL -68995)
-            steps = [abs(b - a) for a, b in zip(cvd_hist, cvd_hist[1:])]
-            typical = (sum(steps) / len(steps)) * 4.0 if steps else 0.0
-            cvd_roc = max(-5.0, min(5.0, cvd_roc_raw / typical)) if typical > 1e-9 else 0.0
+        if len(self._cvd_history[asset]) >= 5:
+            cvd_roc = self._cvd_history[asset][-1] - self._cvd_history[asset][-5]
         else:
-            cvd_roc_raw = 0.0
             cvd_roc = 0.0
-        cvd_min = float(getattr(Config, "CVD_ROC_MIN_NORM", 0.15))   # isse chhota = noise, bonus nahi
 
-        breakdown = {"Session": session_name, "CVDRoC": round(cvd_roc, 2), "CVDRoCRaw": round(cvd_roc_raw, 2)}
+        breakdown = {"Session": session_name, "CVDRoC": round(cvd_roc, 2)}
         with self.topology.lock:
             c15 = self.topology.get_completed(asset, 900)
             if len(c15) < 55:
@@ -3005,12 +2583,12 @@ class InstitutionalSignalEngine:
                 flow_score += 5
                 flow_reasons.append("VolExpansion")
 
-            if direction == "BUY" and cvd_roc >= cvd_min:
+            if direction == "BUY" and cvd_roc > 0:
                 flow_score += 5
-                flow_reasons.append(f"CVD_ROC+({cvd_roc:.2f}x)")
-            elif direction == "SELL" and cvd_roc <= -cvd_min:
+                flow_reasons.append(f"CVD_ROC+({cvd_roc:.1f})")
+            elif direction == "SELL" and cvd_roc < 0:
                 flow_score += 5
-                flow_reasons.append(f"CVD_ROC-({cvd_roc:.2f}x)")
+                flow_reasons.append(f"CVD_ROC-({cvd_roc:.1f})")
 
             if abs_meter.get("direction") == direction and abs_meter.get("score", 0) >= Config.ABSORPTION_MIN_SCORE:
                 flow_score += 4
@@ -3134,7 +2712,7 @@ class InstitutionalSignalEngine:
 
         p_tag = f" | Pat:{p_name}" if p_name and p_name != "NONE" else ""
         reason = (f"{session_name} {quad_code}{p_tag} | T:{trend_score} L:{loc_score} "
-                  f"F:{flow_score} S:{struct_score} | CVD-ROC:{cvd_roc:+.2f}x (raw {cvd_roc_raw:+.0f})")
+                  f"F:{flow_score} S:{struct_score} | CVD-ROC:{cvd_roc:+.1f}")
         return {
             "status": status, "direction": direction, "score": total_score,
             "reason": reason, "breakdown": breakdown, "patterns": patterns,
@@ -3142,8 +2720,53 @@ class InstitutionalSignalEngine:
         }
 
 # =====================================================================
-# SL / TP -> smart_sl.py (SmartSLBrain). Purana DynamicStopLoss yahan se hata diya.
+# DYNAMIC STOP LOSS
 # =====================================================================
+class DynamicStopLoss:
+    def __init__(self, topology):
+        self.topology = topology
+
+    def calculate(self, asset, direction, entry, atr):
+        buffer = max(atr * 0.8, entry * 0.004)
+        with self.topology.lock:
+            sr = self.topology.support_resistance[asset]
+            nearest_support, nearest_resistance = None, None
+            if sr["support"]:
+                c = [s for s in sr["support"] if s < entry and (entry - s) / entry < 0.06]
+                if c:
+                    nearest_support = max(c)
+            if sr["resistance"]:
+                c = [r for r in sr["resistance"] if r > entry and (r - entry) / entry < 0.06]
+                if c:
+                    nearest_resistance = min(c)
+
+        default_sl = entry + 1.5 * atr if direction == "SELL" else entry - 1.5 * atr
+        if direction == "SELL":
+            sl = (nearest_resistance + 0.4 * atr) if nearest_resistance else default_sl
+            if sl - entry > 1.8 * atr:
+                sl = default_sl
+            sl = max(sl, entry + buffer)
+        else:
+            sl = (nearest_support - 0.4 * atr) if nearest_support else default_sl
+            if entry - sl > 1.8 * atr:
+                sl = default_sl
+            sl = min(sl, entry - buffer)
+
+        risk = abs(entry - sl)
+        if risk < buffer * 0.5:
+            sl = entry - buffer if direction == "BUY" else entry + buffer
+            risk = buffer
+
+        if direction == "BUY":
+            tp1 = entry + Config.TP1_RR * risk
+            tp2 = entry + Config.TP2_RR * risk
+            tp3 = entry + Config.TP3_RR * risk
+        else:
+            tp1 = entry - Config.TP1_RR * risk
+            tp2 = entry - Config.TP2_RR * risk
+            tp3 = entry - Config.TP3_RR * risk
+
+        return sl, tp1, tp2, tp3, risk, Config.TP2_RR
 
 
 # =====================================================================
@@ -3399,8 +3022,7 @@ class TelegramPipeline:
 
     def fire_signal(self, asset, direction, price, sl, tp1, tp2, tp3, logic, news,
                     score, trade_id, session, rr, regime, signal_token=None, tier="HIGH", quantity=0.0, runner=False):
-        tp3_label = (f"🏃 TP3 ({Config.TP3_PCT:.2f}% - 20% Runner)" if runner
-                     else f"🚀 TP3 ({Config.TP3_PCT:.2f}% - 20%)")
+        tp3_label = "🏃 TP3 (4R) + Trailing Runner (20%)" if runner else "🚀 TP3 (3.5R - 20%)"
         dir_emoji = "🟢 LONG / BUY" if direction == "BUY" else "🔴 SHORT / SELL"
         tier_badge = "🔥 EXTREME" if tier == "EXTREME" else ("⚡ HIGH" if tier == "HIGH" else "✅ VALID")
         msg = (
@@ -3411,9 +3033,9 @@ class TelegramPipeline:
             f"🏆 <b>Quality:</b> {tier_badge} ({score}/100)\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━\n"
             f"💰 <b>Entry:</b> <code>{price:.2f}</code>\n"
-            f"🛑 <b>SL ({abs(price - sl) / price * 100:.2f}%):</b> <code>{sl:.2f}</code>\n"
-            f"🎯 <b>TP1 ({Config.TP1_PCT:.2f}% - 50%):</b> <code>{tp1:.2f}</code>\n"
-            f"🎯 <b>TP2 ({Config.TP2_PCT:.2f}% - 30% + Profit Lock):</b> <code>{tp2:.2f}</code>\n"
+            f"🛑 <b>SL:</b> <code>{sl:.2f}</code>\n"
+            f"🎯 <b>TP1 (1R - 50%):</b> <code>{tp1:.2f}</code>\n"
+            f"🎯 <b>TP2 (2R - 30%):</b> <code>{tp2:.2f}</code>\n"
             f"<b>{tp3_label}:</b> <code>{tp3:.2f}</code>\n"
             f"📦 <b>Qty:</b> <code>{quantity}</code> | <b>RR:</b> 1:{rr:.2f}\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -3432,19 +3054,17 @@ class TelegramPipeline:
             "reply_markup": json.dumps(keyboard)
         })
 
-    def fire_partial_tp(self, trade_id, asset, direction, tp_level, price, new_sl, booked=None):
+    def fire_partial_tp(self, trade_id, asset, direction, tp_level, price, new_sl):
         msg = (
             f"🎯 <b>{tp_level} – {Config.DISPLAY_NAMES.get(asset, asset)} (#{trade_id})</b>\n"
             f"✅ Price: <code>{price:.2f}</code>\n"
             f"🛡️ SL: <code>{new_sl:.2f}</code>"
         )
-        if booked is not None:
-            msg += f"\n💰 Booked: <code>{booked:+.2f}</code>"
         self.queue.put(msg)
 
-    def fire_trade_close(self, trade_id, asset, entry, exit_price, pnl, reason, entry_time, qty=0.0):
+    def fire_trade_close(self, trade_id, asset, entry, exit_price, pnl, reason, entry_time):
         hold_min = max(1, int((time.time() - entry_time) / 60))
-        pnl_pct = (pnl / (entry * qty)) * 100 if entry and qty else 0
+        pnl_pct = (pnl / entry) * 100 if entry else 0
         status = "🟢 PROFIT" if pnl > 0 else "🔴 LOSS" if pnl < 0 else "⚪ BE"
         msg = (
             f"<b>🔒 Trade #{trade_id} Closed – {Config.DISPLAY_NAMES.get(asset, asset)}</b>\n"
@@ -3488,26 +3108,24 @@ class ActiveTradeLifecycle:
 
                     if self.orch.absorption_meter.get_strong_opposite(asset, trade['direction']):
                         raw = (current_price - trade['entry']) if trade['direction'] == 'BUY' else (trade['entry'] - current_price)
-                        if Config.REVERSAL_EXIT_ENABLED:
-                            # v12: profit mein = close, loss mein = fixed SL chalne do + sirf warning
-                            in_profit, _raw, _est = self.orch._trade_net_profit(trade, current_price)
-                            if in_profit:
-                                to_close.append((tid, current_price, raw, "Reversal-Absorption (Profit Exit)"))
-                                continue
-                            self.orch._reversal_warn(trade, current_price, "Absorption")
-                        else:
-                            to_close.append((tid, current_price, raw, "Reversal-Absorption"))
-                            continue
+                        to_close.append((tid, current_price, raw, "Reversal-Absorption"))
+                        continue
 
                     if health < Config.HEALTH_EMERGENCY_THRESHOLD and not trade.get('tp1_hit'):
                         raw = (current_price - trade['entry']) if trade['direction'] == 'BUY' else (trade['entry'] - current_price)
                         to_close.append((tid, current_price, raw, f"EmergencyHealth-{health}%"))
                         continue
 
-                    max_hold = Config.RUNNER_MAX_HOLD_SECONDS if (trade.get('runner') or trade.get('tp_level')) else Config.MAX_HOLD_TIME
+                    max_hold = Config.RUNNER_MAX_HOLD_SECONDS if trade.get('runner') else Config.MAX_HOLD_TIME
                     if trade_duration > max_hold:
                         raw = (current_price - trade['entry']) if trade['direction'] == 'BUY' else (trade['entry'] - current_price)
                         to_close.append((tid, current_price, raw, f"MaxHold-{int(max_hold / 3600)}h"))
+                        continue
+
+                    if (not trade.get('tp1_hit') and trade_duration > Config.TIME_DECAY_SECONDS and
+                            abs(current_price - trade['entry']) / max(trade['entry'], 1e-6) < Config.TIME_DECAY_THRESHOLD_PCT):
+                        raw = (current_price - trade['entry']) if trade['direction'] == 'BUY' else (trade['entry'] - current_price)
+                        to_close.append((tid, current_price, raw, "TimeDecay-60m"))
                         continue
 
                 for tid, price, raw, reason in to_close:
@@ -3594,10 +3212,7 @@ class BacktestEngine:
             direction = res["direction"]
             entry = price
             atr = self.topology.get_atr(symbol, period=14, tf=900) or (price * 0.008)
-            _legacy_plan = self.dynamic_sl.calculate(symbol, direction, entry, atr)
-            if _legacy_plan is None:
-                continue          # SmartSL skip (late entry / no structure)
-            sl, tp1, tp2, tp3, risk, rr = _legacy_plan
+            sl, tp1, tp2, tp3, risk, rr = self.dynamic_sl.calculate(symbol, direction, entry, atr)
 
             tp1_hit = tp2_hit = False
             exit_price, exit_reason = None, None
@@ -3789,6 +3404,27 @@ class ImpulseMomentumEngine:
         return out
 
     @staticmethod
+    def build_trade(direction: str, entry: float, atr: float, anchor: float) -> Optional[dict]:
+        """Structure-based SL (anchor), ATR se bounded. Bahut door anchor ho to trade skip (chase nahi)."""
+        if atr <= 0 or entry <= 0:
+            return None
+        min_d = max(Config.MIN_SL_ATR_MULT * atr, entry * 0.0035)
+        max_d = Config.MAX_SL_ATR_MULT * atr
+        wrong_side = (direction == "BUY" and anchor >= entry) or (direction == "SELL" and anchor <= entry)
+        dist = min_d if wrong_side else abs(entry - anchor)
+        if dist > max_d:
+            return None
+        dist = max(dist, min_d)
+        sign = 1 if direction == "BUY" else -1
+        return {
+            "sl": entry - sign * dist,
+            "tp1": entry + sign * Config.TP1_RR * dist,
+            "tp2": entry + sign * Config.TP2_RR * dist,
+            "tp3": entry + sign * Config.IMPULSE_TP3_RR * dist,
+            "risk": dist, "rr": Config.IMPULSE_TP3_RR,
+        }
+
+    @staticmethod
     def immediate_entry(imp: dict, price: float, atr: float, recent_move_atr: float) -> Tuple[bool, str]:
         if imp["strength"] < Config.IMPULSE_IMMEDIATE_MIN_STRENGTH:
             return False, f"strength {imp['strength']} < {Config.IMPULSE_IMMEDIATE_MIN_STRENGTH}"
@@ -3930,16 +3566,10 @@ class ImpulseMomentumEngine:
             if mode is None:
                 return None
 
-            with self.topology.lock:
-                _sr = self.topology.support_resistance.get(asset, {}) or {}
-                _sup = list(_sr.get("support", []) or [])
-                _res = list(_sr.get("resistance", []) or [])
-            _plan = SmartSLBrain.plan_from_data(d, price, atr, c15=c15, c5=c5, support=_sup,
-                                                resistance=_res, anchor=anchor, cfg=Config)
-            if not _plan.get("ok"):
-                self._note(asset, f"{d} {mode}: SmartSL skip - {_plan.get('reason')}")
-                return {"ok": False, "reason": f"SmartSL: {_plan.get('reason')}", "gate": "SmartSL", "imp": imp}
-            trade = _plan
+            trade = self.build_trade(d, price, atr, anchor)
+            if trade is None:
+                self._note(asset, f"{d} {mode}: stop too wide, skipped")
+                return {"ok": False, "reason": "StopTooWide", "gate": "ImpulseStop", "imp": imp}
 
             return {
                 "ok": True, "direction": d, "mode": mode, "entry": price, "atr": atr,
@@ -4134,9 +3764,8 @@ class ImpulseBacktester:
                                 anchor = pb - 0.3 * atr if d == "BUY" else pb + 0.3 * atr
                     if mode is not None:
                         entry = c[i + 1]["open"]
-                        plan = SmartSLBrain.plan_from_data(d, entry, atr, c15=c[max(0, i - 130):i + 1],
-                                                           anchor=anchor, cfg=Config)
-                        if plan.get("ok"):
+                        plan = ImpulseMomentumEngine.build_trade(d, entry, atr, anchor)
+                        if plan is not None:
                             trade = {
                                 "dir": d, "entry": entry, "sl0": plan["sl"], "sl": plan["sl"],
                                 "tp1": plan["tp1"], "tp2": plan["tp2"], "tp3": plan["tp3"], "risk": plan["risk"],
@@ -4166,20 +3795,18 @@ class ImpulseBacktester:
         # 2) targets
         if not t["tp1_hit"] and ((d == "BUY" and bar["high"] >= t["tp1"]) or (d == "SELL" and bar["low"] <= t["tp1"])):
             t["tp1_hit"] = True
-            t["realized_r"] += 0.5 * abs(t["tp1"] - t["entry"]) / risk
+            t["realized_r"] += 0.5 * Config.TP1_RR
             t["remaining"] -= 0.5
-            if not Config.FIXED_SL_ONLY:      # v12: live bot ki tarah initial SL fixed
-                t["sl"] = t["entry"]
+            t["sl"] = t["entry"]
         if t["tp1_hit"] and not t["tp2_hit"] and ((d == "BUY" and bar["high"] >= t["tp2"]) or (d == "SELL" and bar["low"] <= t["tp2"])):
             t["tp2_hit"] = True
-            t["realized_r"] += 0.3 * abs(t["tp2"] - t["entry"]) / risk
+            t["realized_r"] += 0.3 * Config.TP2_RR
             t["remaining"] -= 0.3
-            if not Config.FIXED_SL_ONLY:
-                t["sl"] = t["tp1"]
+            t["sl"] = t["tp1"]
         if t["tp2_hit"] and not t["tp3_hit"] and ((d == "BUY" and bar["high"] >= t["tp3"]) or (d == "SELL" and bar["low"] <= t["tp3"])):
             t["tp3_hit"] = True
         # 3) runner trail
-        if t["tp1_hit"] and atr > 0 and not Config.FIXED_SL_ONLY:
+        if t["tp1_hit"] and atr > 0:
             t["trail_ref"] = max(t["trail_ref"], bar["high"]) if d == "BUY" else min(t["trail_ref"], bar["low"])
             mult = Config.TRAIL_ATR_MULT_TIGHT if t["tp3_hit"] else Config.TRAIL_ATR_MULT
             trail = t["trail_ref"] - sign * mult * atr
@@ -4273,7 +3900,7 @@ class AIOrchestrator:
         self.pending_queue = PendingVerificationQueue(
             self.topology, self.futures_stream, self.memory, self._correlation_shield_ok
         )
-        self.smart_sl = SmartSLBrain(self.topology, cfg=Config)
+        self.dynamic_sl = DynamicStopLoss(self.topology)
         self.health_engine = TradeHealthEngine(self.topology, self.cache)
         self.sizing_engine = PositionSizingEngine(self.memory)
         self.sizing_engine.sync_config_balance()
@@ -4283,33 +3910,6 @@ class AIOrchestrator:
         self.telegram = TelegramPipeline(orch=self)
         if getattr(self.signal_engine, "xray_brain", None) is not None:
             self.signal_engine.xray_brain.telegram = self.telegram
-
-        # v12: Confluence gate + reversal state (safe: fail ho to log hota hai, crash nahi)
-        self.confluence = None
-        self._last_reversal_warn = {}
-        if HAS_CONFLUENCE and Config.CONFLUENCE_ENABLED:
-            try:
-                self.confluence = ConfluenceGate(
-                    topology=self.topology,
-                    futures_stream=self.futures_stream,
-                    xray=getattr(getattr(self.signal_engine, "xray_brain", None), "xray", None),
-                    multi_oi=getattr(self.signal_engine, "multi_oi", None),
-                    cfg=Config,
-                )
-                logger.info(f"✅ ConfluenceGate ready (min {Config.CONFLUENCE_MIN_PASS}/5, CVD+HTF mandatory)")
-            except Exception as e:
-                logger.error(f"ConfluenceGate init error: {e}", exc_info=True)
-                self.confluence = None
-
-        # v14: Trade Autopsy (MFE/MAE + diagnosis). Fail ho to bot bina autopsy ke chalta hai.
-        self.autopsy = None
-        if HAS_AUTOPSY and Config.AUTOPSY_ENABLED:
-            try:
-                self.autopsy = TradeAutopsy(db_path=Config.AUTOPSY_DB_PATH,
-                                            mongo_db=getattr(self.mongo, "db", None), cfg=Config)
-            except Exception as e:
-                logger.error(f"TradeAutopsy init error: {e}", exc_info=True)
-                self.autopsy = None
 
         self.active_trades = {}
         self.trade_lock = threading.Lock()
@@ -4390,17 +3990,8 @@ class AIOrchestrator:
                     'signal_token': t.get('signal_token'),
                     'quantity': float(t.get('quantity', 0) or 0),
                     'risk_usd': float(t.get('risk_usd', 0) or 0),
-                    'runner': bool(t.get('runner', False)),
-                    'booked_pnl': float(t.get('booked_pnl', 0) or 0),
+                    'runner': bool(t.get('runner', False))
                 }
-                tr = self.active_trades[tid]
-                level = int(t.get('tp_level', 0) or 0) or (2 if tr['tp2_hit'] else 1 if tr['tp1_hit'] else 0)
-                tr['tp_level'] = level
-                tr['tp3_hit'] = level >= 3
-                tr['profit_locked'] = tr['tp2_hit']
-                tr['sl'] = locked_sl(tr, level)
-                if self.autopsy is not None:
-                    self.autopsy.register_restored(self.active_trades[tid])
         timestamps = self.db.get_recent_signal_timestamps(86400)
         self.signal_timestamps = deque(timestamps[-100:], maxlen=100)
         logger.info(f"Restored {len(self.active_trades)} open trades, {len(timestamps)} recent signals")
@@ -4501,7 +4092,6 @@ class AIOrchestrator:
     def _handle_price_tick(self, asset, price, volume):
         self.asset_state[asset]["price"] = price
         self.topology.process_tick(asset, price, volume)
-        self._autopsy_feed(asset, price)          # v14: MFE/MAE tracking (SL wale tick se pehle)
         self._update_active_trades(asset, price)
 
         if self.topology.candle_just_closed[60].get(asset, False) or self.topology.candle_just_closed[300].get(asset, False):
@@ -4534,8 +4124,6 @@ class AIOrchestrator:
             self._run_fast_track(asset, price)
             with self.trade_lock:
                 has_open_trade = any(t['asset'] == asset for t in self.active_trades.values())
-            if has_open_trade:
-                self._reversal_scan(asset, price)   # v12: profit mein = auto exit, loss mein = sirf warning
 
         if self.topology.candle_just_closed[900].get(asset, False):
             self._update_indicators(asset, price)
@@ -4633,32 +4221,8 @@ class AIOrchestrator:
                 self.memory.update_state({"rejected_signals_count": 1})
                 return
 
-            gate_ok, gate_reason, gate_name, conf_res = self._entry_gates_v12(asset, direction, price)
-            if not gate_ok:
-                self.db.log_rejected(asset, price, score, gate_reason,
-                                     self.asset_state[asset]["volatility"],
-                                     breakdown.get("Regime", "V10_INST"),
-                                     gate_name, score_breakdown=json.dumps(breakdown),
-                                     status="REJECTED", direction=direction)
-                self.memory.update_state({"rejected_signals_count": 1})
-                logger.info(f"🧱 {gate_name} blocked [{asset}] {direction}: {gate_reason}")
-                return
-            if conf_res:
-                breakdown["Confluence"] = conf_res.get("summary", "")
-                reason = f"{reason} | {conf_res.get('summary', '')}"
-
-            sl_plan = self.smart_sl.plan(asset, direction, price)
-            if not sl_plan["ok"]:
-                self.db.log_rejected(asset, price, score, f"SmartSL: {sl_plan['reason']}",
-                                     self.asset_state[asset]["volatility"],
-                                     breakdown.get("Regime", "V10_INST"),
-                                     "SmartSL", score_breakdown=json.dumps(breakdown),
-                                     status="REJECTED", direction=direction)
-                self.memory.update_state({"rejected_signals_count": 1})
-                logger.info(f"🧭 SmartSL skip [{asset}] {direction}: {sl_plan['reason']}")
-                return
-            sl, tp1, tp2, tp3, risk, rr = (sl_plan[k] for k in ("sl", "tp1", "tp2", "tp3", "risk", "rr"))
-            reason = f"{reason} | SL {sl_plan['sl_pct']:.2f}% {sl_plan['anchor_kind']}"
+            atr = self.topology.get_atr(asset, period=14, tf=900) or (price * 0.008)
+            sl, tp1, tp2, tp3, risk, rr = self.dynamic_sl.calculate(asset, direction, price, atr)
 
             sizing = self._size_signal(asset, direction, price, sl, score, self.asset_state[asset]["htf_trend"])
             if sizing.get("skipped"):
@@ -4757,165 +4321,6 @@ class AIOrchestrator:
         except Exception as e:
             logger.error(f"Fast reject log error: {e}")
 
-    # ---------------- v14: Trade Autopsy hooks (sirf observe; trade ko kabhi nahi rokte) ----------------
-    def _autopsy_feed(self, asset, price):
-        if self.autopsy is not None:
-            self.autopsy.feed_price(asset, price)
-
-    def _autopsy_open(self, trade_id, signal, price, sl, tp1, tp2, tp3, qty, risk_usd, runner):
-        if self.autopsy is None:
-            return
-        try:
-            asset = signal.get('asset', '')
-            sl_pct, anchor_kind = parse_sl_from_logic(signal.get('logic', ''))
-            conf = {}
-            if self.confluence is not None:
-                last = self.confluence.last(asset, "entry")
-                if last:
-                    conf = {"summary": last.get("summary", ""), "ok": last.get("ok"),
-                            "age_sec": int(time.time() - last.get("ts", time.time())),
-                            "checks": {k: {"ok": v.get("ok"), "detail": str(v.get("detail", ""))[:160]}
-                                       for k, v in (last.get("checks") or {}).items()}}
-            flow = {}
-            try:
-                sym = asset.lower()
-                w = self.futures_stream.get_flow_window(sym, Config.CVD_WINDOW_MINUTES)
-                flow = {"imbalance_pct": round(w["imbalance"] * 100.0, 2), "delta": round(w["delta"], 3),
-                        "price_chg_pct": round(w["price_chg_pct"], 3),
-                        "cvd_div": self.futures_stream.get_cvd_divergence(sym, Config.CVD_WINDOW_MINUTES)}
-            except Exception:
-                pass
-            ctx = {
-                "source": "FAST" if signal.get('fast_track') else "15M",
-                "regime": signal.get('regime', ''), "session": signal.get('session', ''),
-                "score": signal.get('score', 0), "confidence": signal.get('confidence', ''),
-                "htf_trend": signal.get('htf_trend', ''), "signal_type": signal.get('signal_type', ''),
-                "sl_pct": sl_pct, "anchor_kind": anchor_kind, "runner": bool(runner),
-                "volatility": signal.get('volatility', ''), "confluence": conf, "flow": flow,
-            }
-            trade = {"id": trade_id, "asset": asset, "direction": signal.get('direction', 'BUY'),
-                     "entry": price, "sl": sl, "tp1": tp1, "tp2": tp2, "tp3": tp3,
-                     "entry_time": int(time.time()), "quantity": qty, "risk_usd": risk_usd,
-                     "regime": signal.get('regime', '')}
-            self.autopsy.on_open(trade, ctx)
-        except Exception as e:
-            logger.error(f"Autopsy open hook error: {e}", exc_info=True)
-
-    def _autopsy_close(self, tid, trade, price, pnl, reason):
-        if self.autopsy is not None:
-            self.autopsy.on_close(tid, price, pnl, reason, trade=trade)
-
-    # ---------------- v12: capacity + confluence gate / reversal logic ----------------
-    def _entry_gates_v12(self, asset, direction, price):
-        """(ok, reason, gate_name, details). Pehle capacity (1/coin, max 2 total), phir confluence."""
-        with self.trade_lock:
-            total_open = len(self.active_trades)
-            asset_open = sum(1 for t in self.active_trades.values() if t['asset'] == asset)
-        if asset_open >= Config.MAX_TRADES_PER_ASSET:
-            return False, f"Max {Config.MAX_TRADES_PER_ASSET} open trade per coin ({asset})", "MaxPerAsset", {}
-        if total_open >= Config.MAX_OPEN_TRADES:
-            return False, f"Max {Config.MAX_OPEN_TRADES} concurrent trades open", "MaxOpenTrades", {}
-        if not Config.CONFLUENCE_ENABLED:
-            return True, "confluence disabled", "Confluence", {}
-        if self.confluence is None:
-            return (not Config.CONFLUENCE_FAIL_CLOSED), "Confluence gate unavailable", "Confluence", {}
-        try:
-            res = self.confluence.check(asset, direction, price, mode="entry")
-            return bool(res.get("ok")), res.get("reason", ""), "Confluence", res
-        except Exception as e:
-            logger.error(f"Confluence gate error [{asset}]: {e}", exc_info=True)
-            return (not Config.CONFLUENCE_FAIL_CLOSED), f"Confluence error: {e}", "Confluence", {}
-
-    def _trade_net_profit(self, trade, price):
-        """(in_profit, raw_move, est_net_move). _close_trade wale hi formula se."""
-        entry = float(trade.get('entry', 0) or 0)
-        raw = (price - entry) if trade.get('direction', 'BUY') == 'BUY' else (entry - price)
-        est = trade_pnl(trade, price, qty=1.0)[1]
-        return est > 0.0, raw, est
-
-    def _reversal_warn(self, trade, price, source, summary=""):
-        """Loss mein chal rahe trade par opposite confirm: SL chalne do, sirf Telegram warning (rate-limited)."""
-        tid = trade.get('id')
-        now = time.time()
-        if now - self._last_reversal_warn.get(tid, 0.0) < Config.REVERSAL_ALERT_COOLDOWN_SECONDS:
-            return
-        self._last_reversal_warn[tid] = now
-        d = trade.get('direction', 'BUY')
-        entry = float(trade.get('entry', 0) or 0)
-        opp = "SELL" if d == "BUY" else "BUY"
-        _, raw, _est = self._trade_net_profit(trade, price)
-        pct = (raw / entry * 100.0) if entry else 0.0
-        try:
-            self.telegram.send_message(
-                f"⚠️ <b>REVERSAL WARNING ({trade.get('asset', '')})</b>\n"
-                f"Open: <b>{d}</b> @ {entry:.2f} | Now {price:.2f} ({pct:+.2f}%)\n"
-                f"Opposite <b>{opp}</b> confirm: {html.escape(str(source))} {html.escape(str(summary))}\n"
-                f"🛡️ Trade loss mein hai - <b>fixed SL {float(trade.get('sl', 0)):.2f}</b> chalega, market close nahi kiya."
-            )
-        except Exception as e:
-            logger.error(f"Reversal warn error: {e}")
-
-    def _opposite_signal_source(self, asset, d):
-        opp = "SELL" if d == "BUY" else "BUY"
-        try:
-            if self.absorption_meter.get_strong_opposite(asset, d):
-                return "Absorption"
-        except Exception:
-            pass
-        try:
-            with self.impulse.lock:
-                imp = self.impulse.active.get(asset)
-                if (imp and imp.get("direction") == opp and imp.get("stage") != "FIRED"
-                        and float(imp.get("strength", 0)) >= Config.IMPULSE_MIN_STRENGTH):
-                    return f"Impulse({imp.get('kind')},{int(float(imp.get('strength', 0)))})"
-        except Exception:
-            pass
-        return ""
-
-    def _reversal_scan(self, asset, price):
-        """Open trade ke khilaf CONFIRMED opposite signal (source + confluence):
-           profit mein (ya TP1 hit + net +ve) = market par close + Telegram; loss mein = fixed SL + sirf warning."""
-        if not Config.REVERSAL_EXIT_ENABLED:
-            return
-        try:
-            with self.trade_lock:
-                trade = next((dict(t) for t in self.active_trades.values() if t['asset'] == asset), None)
-            if not trade:
-                return
-            d = trade['direction']
-            opp = "SELL" if d == "BUY" else "BUY"
-            source = self._opposite_signal_source(asset, d)
-            conf_ok, summary, inst_rev = True, "", False
-            if self.confluence is not None:
-                res = self.confluence.check(asset, opp, price, mode="reversal")
-                conf_ok = bool(res.get("ok"))
-                summary = res.get("summary", "")
-                inst_rev = bool(res.get("inst_reversal"))
-            if not source and not inst_rev:
-                return
-            if not conf_ok and not trade.get('profit_locked'):
-                return      # TP2 ke baad (80% booked) sirf opposite source kaafi hai
-            if not source:
-                source = "Institutional"
-            in_profit, raw, _est = self._trade_net_profit(trade, price)
-            if in_profit:
-                try:
-                    self.telegram.send_message(
-                        f"🔁 <b>REVERSAL PROFIT EXIT ({asset})</b>\n"
-                        f"Open <b>{d}</b> @ {trade['entry']:.2f} -> market close @ {price:.2f}\n"
-                        f"Opposite <b>{opp}</b> confirmed: {html.escape(source)} {html.escape(summary)}\n"
-                        f"💰 Profit book kiya (reversal se pehle)."
-                    )
-                except Exception as e:
-                    logger.error(f"Reversal exit alert error: {e}")
-                with self.trade_lock:
-                    if trade['id'] in self.active_trades:
-                        self._close_trade(trade['id'], price, raw, f"Reversal-ProfitExit ({source})")
-            else:
-                self._reversal_warn(trade, price, source, summary)
-        except Exception as e:
-            logger.error(f"Reversal scan error [{asset}]: {e}", exc_info=True)
-
     def _run_fast_track(self, asset, price):
         """5m candle close par Impulse scan -> entry decision -> gates -> signal (5m queue bypass)."""
         if not Config.FAST_TRACK_ENABLED:
@@ -4933,7 +4338,7 @@ class AIOrchestrator:
             daily_active, _ = self.is_daily_cb_active()
             weekly_active, _ = self.is_weekly_cb_active()
             if mcb_active or daily_active or weekly_active:
-                self.impulse._note(asset, "Circuit breaker active: fast-track paused")
+                self.impulse.note(asset, "Circuit breaker active: fast-track paused")
                 return
 
             dec = self.impulse.decide_entry(asset, price)
@@ -4956,12 +4361,6 @@ class AIOrchestrator:
                 self._log_fast_reject(asset, price, direction,
                                        f"Asset cooldown ({int(Config.FAST_ASSET_COOLDOWN_SECONDS / 60)}m)",
                                        "Cooldown", strength)
-                return
-
-            gate_ok, gate_reason, gate_name, conf_res = self._entry_gates_v12(asset, direction, price)
-            if not gate_ok:
-                self._log_fast_reject(asset, price, direction, gate_reason, gate_name, strength,
-                                      extra={"confluence": conf_res.get("summary", "")} if conf_res else None)
                 return
 
             corr_ok, corr_reason = self._correlation_shield_ok(asset, direction)
@@ -4994,15 +4393,11 @@ class AIOrchestrator:
             tier = "EXTREME" if score >= 80 else ("HIGH" if score >= 65 else "VALID")
             token = f"V11-{asset}-{int(time.time() * 1000)}"
             trade_id = self.db.generate_trade_id()
-            logic = (f"{dec['kind']} {dec['mode']} | str:{score} | HTF:{dec['bias']}"
+            logic = (f"{dec['kind']} {dec['mode']} | str:{score} | HTF:{dec['bias']}={dec['b']}"
                      f"{' counter-trend' if dec['counter'] else ''} | ATR15:{dec['atr']:.2f}")
             breakdown = {"Regime": "IMPULSE", "Kind": dec["kind"], "Mode": dec["mode"],
                          "Strength": score, "HTFBias": dec["bias"], "CounterTrend": dec["counter"],
                          "Total": score, "Direction": direction}
-            if conf_res:
-                breakdown["Confluence"] = conf_res.get("summary", "")
-                logic = f"{logic} | {conf_res.get('summary', '')}"
-            logic = f"{logic} | SL {dec.get('sl_pct', 0.0):.2f}% {dec.get('anchor_kind', '')}"
             signal = {
                 'asset': asset, 'direction': direction, 'entry': price,
                 'sl': dec['sl'], 'tp1': dec['tp1'], 'tp2': dec['tp2'], 'tp3': dec['tp3'],
@@ -5111,23 +4506,17 @@ class AIOrchestrator:
                 logger.info(f"🛑 Blocked extra trade for {asset} {direction}: active {open_dir} trade running")
                 return
 
-            if total_open >= Config.MAX_OPEN_TRADES:
-                logger.info(f"🛑 Blocked {asset} {direction}: max {Config.MAX_OPEN_TRADES} active trades already open")
+            if total_open >= 2:
+                logger.info(f"🛑 Blocked {asset} {direction}: max 2 active trades already open")
                 return
 
             if signal.get('fast_track'):
                 sl, tp1, tp2, tp3 = signal['sl'], signal['tp1'], signal['tp2'], signal['tp3']
                 risk = abs(price - sl)
-                rr = float(signal.get('rr') or (abs(tp2 - price) / risk if risk > 0 else 0.0))
+                rr = float(signal.get('rr') or Config.IMPULSE_TP2_RR)
             else:
-                sl_plan = self.smart_sl.plan(asset, direction, price)
-                if not sl_plan["ok"]:
-                    self.db.log_rejected(asset, price, signal.get('score', 0),
-                                         f"SmartSL(final): {sl_plan['reason']}", signal['volatility'],
-                                         signal['regime'], "SmartSL", status="REJECTED", direction=direction)
-                    self.memory.update_state({"rejected_signals_count": 1})
-                    return
-                sl, tp1, tp2, tp3, risk, rr = (sl_plan[k] for k in ("sl", "tp1", "tp2", "tp3", "risk", "rr"))
+                atr = self.topology.get_atr(asset, period=14, tf=900) or (price * 0.008)
+                sl, tp1, tp2, tp3, risk, rr = self.dynamic_sl.calculate(asset, direction, price, atr)
             runner = bool(signal.get('runner'))
 
             sqs = signal['sqs']
@@ -5207,10 +4596,8 @@ class AIOrchestrator:
                     'entry_time': int(time.time()),
                     'health': 100, 'regime': regime, 'signal_token': token,
                     'quantity': qty, 'risk_usd': risk_usd,
-                    'runner': runner, 'tp3_hit': False,
-                    'tp_level': 0, 'booked_pnl': 0.0
+                    'runner': runner, 'tp3_hit': False
                 }
-            self._autopsy_open(trade_id, signal, price, sl, tp1, tp2, tp3, qty, risk_usd, runner)
 
             self.memory.update_state({"accepted_signals_count": 1})
             logger.info(f"🚀 FINAL V10 SIGNAL FIRED: {asset} {direction} @ {price:.2f} | TP1:{tp1:.2f} TP2:{tp2:.2f} TP3:{tp3:.2f}")
@@ -5224,65 +4611,48 @@ class AIOrchestrator:
                 if trade['asset'] != asset:
                     continue
 
-                buy = trade['direction'] == 'BUY'
+                d = trade['direction']
                 entry = trade['entry']
-                final = Config.FINAL_TP_LEVEL
+                tp1 = trade.get('tp1', trade['tp'])
+                tp2 = trade.get('tp2', trade['tp'])
+                tp3 = trade.get('tp3', trade['tp'])
 
-                # Ek hi tick mein kai level cross hon to sab ek-ek karke lock hote hain
-                level = trade.get('tp_level', 0)
-                while level < final:
-                    target = tp_price(trade, level + 1)
-                    if not (price >= target if buy else price <= target):
-                        break
-                    level += 1
-                    self._lock_tp_level(tid, trade, level, price)
+                if not trade.get('tp1_hit', False):
+                    if (d == 'BUY' and price >= tp1) or (d == 'SELL' and price <= tp1):
+                        trade['tp1_hit'] = True
+                        self.mongo.update_trade_fields(tid, {'tp1_hit': True})
+                        self.db.update_trade_sqlite(tid, {'tp1_hit': 1})
+                        self.telegram.fire_partial_tp(tid, asset, d, "TP1 (50% Booked)", price, trade['sl'])
 
-                if level >= final:
-                    exit_p = tp_price(trade, final) if Config.SL_FILL_AT_LEVEL else price
-                    to_close.append((tid, exit_p, f"TP{final} Final Target Hit"))
-                elif (price <= trade['sl']) if buy else (price >= trade['sl']):
-                    # sl_armed: pehle price SL ke safe side dikha tha. Warna (restart/gap) market price par fill.
-                    use_level = Config.SL_FILL_AT_LEVEL and trade.get('sl_armed')
-                    exit_p = trade['sl'] if use_level else price
-                    reason = (f"Trailing SL Hit (TP{level} locked)"
-                              if level and Config.TRAIL_SL_ENABLED else "Stop Loss Hit")
-                    to_close.append((tid, exit_p, reason))
+                if trade.get('tp1_hit', False) and not trade.get('tp2_hit', False):
+                    if (d == 'BUY' and price >= tp2) or (d == 'SELL' and price <= tp2):
+                        trade['tp2_hit'] = True
+                        self.mongo.update_trade_fields(tid, {'tp2_hit': True})
+                        self.db.update_trade_sqlite(tid, {'tp2_hit': 1})
+                        self.telegram.fire_partial_tp(tid, asset, d, "TP2 (80% Total Booked)", price, trade['sl'])
+
+                if trade.get('runner') and not trade.get('tp3_hit', False):
+                    if (d == 'BUY' and price >= tp3) or (d == 'SELL' and price <= tp3):
+                        trade['tp3_hit'] = True
+                        self.telegram.fire_partial_tp(tid, asset, d, "TP3 Reached (Runner Active)", price, trade['sl'])
+
+                if d == 'BUY':
+                    if price <= trade['sl']:
+                        raw_move = price - entry
+                        reason = "Stop Loss Hit"
+                        to_close.append((tid, price, raw_move, reason))
+                    elif price >= tp3 and not trade.get('runner'):
+                        to_close.append((tid, price, price - entry, "TP3 Moon Target Hit"))
                 else:
-                    trade['sl_armed'] = True
+                    if price >= trade['sl']:
+                        raw_move = entry - price
+                        reason = "Stop Loss Hit"
+                        to_close.append((tid, price, raw_move, reason))
+                    elif price <= tp3 and not trade.get('runner'):
+                        to_close.append((tid, price, entry - price, "TP3 Moon Target Hit"))
 
-            for tid, exit_p, reason in to_close:
-                trade = self.active_trades.get(tid)
-                if trade:
-                    raw_move = exit_p - trade['entry'] if trade['direction'] == 'BUY' else trade['entry'] - exit_p
-                    self._close_trade(tid, exit_p, raw_move, reason)
-
-    def _lock_tp_level(self, tid, trade, level, price):
-        """TP level lock: TP1/TP2 par partial profit turant total mein jodo, phir SL trail karo."""
-        trade['tp_level'] = level
-        booked_now = None
-        if level <= 2:
-            trade[f'tp{level}_hit'] = True
-            if level == 2:
-                trade['profit_locked'] = True      # 80% book ho chuka
-            booked = trade_pnl(trade, price)[0]
-            booked_now = booked - trade.get('booked_pnl', 0.0)
-            trade['booked_pnl'] = booked
-            self.memory.update_state({"total_pnl": float(booked_now)})
-            self.sizing_engine.invalidate_cache()
-        elif level == 3:
-            trade['tp3_hit'] = True
-        trade['sl'] = locked_sl(trade, level)
-
-        fields = {'tp_level': level, 'stop_loss': trade['sl'], 'booked_pnl': trade.get('booked_pnl', 0.0)}
-        if level <= 2:
-            fields[f'tp{level}_hit'] = True
-        self.mongo.update_trade_fields(tid, fields)
-        self.db.update_trade_sqlite(tid, fields)
-
-        label = {1: "TP1 (50% Booked)", 2: "TP2 (80% Booked)"}.get(level, f"TP{level} Locked")
-        if level < Config.FINAL_TP_LEVEL:
-            self.telegram.fire_partial_tp(tid, trade['asset'], trade['direction'], label,
-                                          price, trade['sl'], booked_now)
+            for tid, exit_p, raw_move, reason in to_close:
+                self._close_trade(tid, exit_p, raw_move, reason)
 
     def _close_trade(self, tid, price, raw_move, reason=""):
         trade = self.active_trades.pop(tid, None)
@@ -5293,19 +4663,37 @@ class AIOrchestrator:
         entry = trade.get('entry', 0)
         asset = trade.get('asset', '')
         d = trade.get('direction', 'BUY')
+        tp1 = trade.get('tp1', entry)
+        tp2 = trade.get('tp2', entry)
+
         qty = float(trade.get('quantity', 0.0))
-        already_booked = float(trade.get('booked_pnl', 0.0))   # TP hit par total_pnl mein jud chuka
-        pnl = trade_pnl(trade, price)[1]                       # poore trade ka PnL
+
+        if trade.get('tp2_hit'):
+            move_tp1 = abs(tp1 - entry)
+            move_tp2 = abs(tp2 - entry)
+            weighted_move = 0.50 * move_tp1 + 0.30 * move_tp2 + 0.20 * raw_move
+        elif trade.get('tp1_hit'):
+            move_tp1 = abs(tp1 - entry)
+            weighted_move = 0.50 * move_tp1 + 0.50 * raw_move
+        else:
+            weighted_move = raw_move
+
+        slippage = abs(entry) * Config.SLIPPAGE_PCT
+        if weighted_move > 0:
+            weighted_move = max(0.0, weighted_move - slippage)
+        else:
+            weighted_move -= slippage
+
+        pnl = weighted_move * qty if qty > 0 else 0.0
 
         self.db.close_trade(tid, price, pnl, reason)
         self.mongo.close_trade_mongo(tid, price, pnl, reason)
-        self._autopsy_close(tid, trade, price, pnl, reason)
-        self.telegram.fire_trade_close(tid, asset, entry, price, pnl, reason, entry_time, qty)
+        self.telegram.fire_trade_close(tid, asset, entry, price, pnl, reason, entry_time)
         logger.info(f"🏁 Trade #{tid} ({asset}) closed @ {price:.2f} | Qty: {qty} | PnL: {pnl:+.2f} | Reason: {reason}")
 
         mem = self.memory.get_or_create_state()
         consec_losses = int(mem.get("consecutive_losses", 0))
-        updates = {"total_trades_closed": 1, "total_pnl": float(pnl - already_booked)}
+        updates = {"total_trades_closed": 1, "total_pnl": float(pnl)}
 
         if pnl > 0:
             updates["total_wins"] = 1
@@ -5326,7 +4714,7 @@ class AIOrchestrator:
 
         daily_balance = float(mem.get("daily_start_balance", Config.ACCOUNT_BALANCE_USD))
         weekly_balance = float(mem.get("weekly_start_balance", Config.ACCOUNT_BALANCE_USD))
-        current_balance = Config.ACCOUNT_BALANCE_USD + float(mem.get("total_pnl", 0.0)) + pnl - already_booked
+        current_balance = Config.ACCOUNT_BALANCE_USD + float(mem.get("total_pnl", 0.0)) + pnl
 
         daily_loss_pct = ((daily_balance - current_balance) / daily_balance * 100) if daily_balance > 0 else 0
         weekly_loss_pct = ((weekly_balance - current_balance) / weekly_balance * 100) if weekly_balance > 0 else 0
@@ -5405,8 +4793,7 @@ class AIOrchestrator:
             "<b>AlphaBot v11.0 PRO Online</b>\n"
             "✅ Backtest + Position Sizing + Daily/Weekly CB Active\n"
             "✅ OI 4-Quadrant + Funding + TP1/TP2/TP3 Scale-Out Active\n"
-            "⚡ Impulse Fast-Track + Runner Trailing + Impulse Radar Active\n"
-            "🧱 v12: Confluence Gate (HTF+XRay+VP+CVD+OI) + Live CVD + Reversal Profit-Exit Active"
+            "⚡ Impulse Fast-Track + Runner Trailing + Impulse Radar Active"
         )
         last_news = 0
         while True:
@@ -5726,24 +5113,6 @@ def start_health_server(orchestrator):
                 })
                 return
 
-            if path_only in ("/api/autopsy", "/autopsy.csv"):
-                if orchestrator.autopsy is None:
-                    self._json({"enabled": False, "note": "Trade Autopsy band hai (AUTOPSY_ENABLED / trade_autopsy.py)"}, 404)
-                    return
-                _q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-                _days = _to_float((_q.get("days") or ["0"])[0], 0.0) or None   # 0 / khaali = saara data
-                if path_only == "/api/autopsy":
-                    self._json(orchestrator.autopsy.summary(_days))
-                else:
-                    body = orchestrator.autopsy.export_csv(_days).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/csv; charset=utf-8")
-                    self.send_header("Content-Disposition", "attachment; filename=trade_autopsy.csv")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                return
-
             if path_only in ("/backtest", "/backtest/result"):
                 q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 if Config.DASHBOARD_TOKEN and not _token_ok(q.get("token", [""])[0]):
@@ -5806,24 +5175,6 @@ def start_health_server(orchestrator):
                 win_pct = (wins / closed_total * 100.0) if closed_total > 0 else 0.0
                 loss_pct = (losses / closed_total * 100.0) if closed_total > 0 else 0.0
                 total_pnl = _to_float(mem.get("total_pnl"), 0.0)
-                gross_profit, gross_loss = 0.0, 0.0
-                try:
-                    _pm = orchestrator.db.get_performance_metrics(mem)
-                    gross_profit = _to_float(_pm.get("gross_profit"), 0.0)
-                    gross_loss = abs(_to_float(_pm.get("gross_loss"), 0.0))
-                    _mg = orchestrator.mongo.get_gross_pnl()
-                    if _mg:
-                        gross_profit, gross_loss = _mg
-                    if gross_profit or gross_loss:
-                        total_pnl = gross_profit - gross_loss   # teeno card ek hi data se
-                except Exception as _gp_err:
-                    logger.debug(f"gross pnl fetch error: {_gp_err}")
-                autopsy_html = ""
-                try:
-                    if orchestrator.autopsy is not None:
-                        autopsy_html = orchestrator.autopsy.render_html()
-                except Exception as _ap_err:
-                    logger.debug(f"autopsy render error: {_ap_err}")
 
                 session_name, _ = InstitutionalSignalEngine.get_ist_session()
                 mcb_active, mcb_min = orchestrator.is_mcb_tripped()
@@ -6001,27 +5352,21 @@ def start_health_server(orchestrator):
                             orchestrator.asset_state.get(asset_sym, {}).get("price"), entry_px
                         )
                         direction = str(trade.get("direction") or "BUY")
-                        qty = _to_float(trade.get("quantity"), 0.0)
-                        booked, pnl = trade_pnl(trade, curr)   # USD, close hone wale hisab jaisa
-                        pnl_pct = (pnl / (entry_px * qty) * 100.0) if entry_px and qty else 0.0
+                        pnl = (curr - entry_px) if direction == "BUY" else (entry_px - curr)
+                        pnl_pct = (pnl / entry_px * 100.0) if entry_px else 0.0
                         pnl_cls = "up" if pnl >= 0 else "down"
                         pnl_arrow = "▲" if pnl >= 0 else "▼"
                         dir_cls = "up" if direction == "BUY" else "down"
 
-                        level = _to_int(trade.get("tp_level"), 0)
-                        if level >= 2:
-                            tp_status = f"<span class='pill pill-ok'>🔒 TP{level} Locked</span>"
+                        if trade.get("tp2_hit"):
+                            tp_status = "<span class='pill pill-ok'>🔒 TP2 Locked</span>"
                             row_stage = "stage-tp2"
-                        elif level == 1:
+                        elif trade.get("tp1_hit"):
                             tp_status = "<span class='pill pill-warn'>🛡️ TP1 Hit · BE</span>"
                             row_stage = "stage-tp1"
                         else:
                             tp_status = "<span class='pill pill-accent'>⏳ Waiting TP1</span>"
                             row_stage = "stage-open"
-                        if level < Config.FINAL_TP_LEVEL:
-                            tp_status += f"<span class='pnl-pct'>Next TP{level + 1}: ${tp_price(trade, level + 1):,.2f}</span>"
-                        if booked:
-                            tp_status += f"<span class='pnl-pct'>Booked ${booked:+,.2f}</span>"
 
                         btn = _ctl_form("/close_trade", "× Close", {"id": tid}, kind="danger")
                         active_rows += (
@@ -6719,20 +6064,10 @@ tr.stage-tp2 td:first-child {{ box-shadow:inset 3px 0 0 var(--success); }}
     <div class="kpi-val">{closed_total}</div>
     <div class="kpi-sub">{wins}W · {losses}L</div>
   </div>
-  <div class="kpi accent-success kpi-glow-up">
-    <div class="kpi-head"><div class="kpi-icon">🟢</div><div class="kpi-label">Gross Profit</div></div>
-    <div class="kpi-val up">▲ +${gross_profit:,.2f}</div>
-    <div class="kpi-sub">{wins} winning trades</div>
-  </div>
-  <div class="kpi accent-danger kpi-glow-down">
-    <div class="kpi-head"><div class="kpi-icon">🔴</div><div class="kpi-label">Gross Loss</div></div>
-    <div class="kpi-val down">▼ -${gross_loss:,.2f}</div>
-    <div class="kpi-sub">{losses} losing trades</div>
-  </div>
   <div class="kpi accent-extreme {pnl_glow_cls}">
-    <div class="kpi-head"><div class="kpi-icon">💰</div><div class="kpi-label">Net PnL</div></div>
+    <div class="kpi-head"><div class="kpi-icon">💰</div><div class="kpi-label">PnL</div></div>
     <div class="kpi-val {pnl_cls}">{pnl_arrow} ${total_pnl:+,.2f}</div>
-    <div class="kpi-sub">Gross Profit - Gross Loss</div>
+    <div class="kpi-sub">Net realized</div>
   </div>
 </section>
 
@@ -6775,8 +6110,6 @@ tr.stage-tp2 td:first-child {{ box-shadow:inset 3px 0 0 var(--success); }}
     <tbody>{reason_rows}</tbody>
   </table></div></div>
 </div>
-
-{autopsy_html}
 
 <h2 class="section-title">⏳ 5m Verification Queue · OrderBook Wall Check</h2>
 <div class="table-wrap"><div class="table-scroll"><table>
