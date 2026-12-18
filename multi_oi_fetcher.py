@@ -3,6 +3,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Optional, Tuple
 import requests
+try:
+    from binance_guard import binance_get                                  # Binance REST ki sajha rok
+except Exception:                                                           # file na ho to bina rok ke chale
+    def binance_get(url, session=None, **kwargs):
+        return (session.get if session is not None else requests.get)(url, **kwargs)
 
 
 class MultiExchangeOIFetcher:
@@ -37,7 +42,7 @@ class MultiExchangeOIFetcher:
             return val
         try:
             url = "https://fapi.binance.com/fapi/v1/openInterest"
-            res = self.session.get(url, params={"symbol": sym}, timeout=self.timeout)
+            res = binance_get(url, session=self.session, params={"symbol": sym}, timeout=self.timeout)
             if res.status_code == 200:
                 data = res.json()
                 raw_oi = data.get("openInterest") if isinstance(data, dict) else None

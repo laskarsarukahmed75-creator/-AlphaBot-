@@ -1,6 +1,11 @@
 # modules/oi_fetcher.py
 import time
 import requests
+try:
+    from binance_guard import binance_get                                  # Binance REST ki sajha rok
+except Exception:                                                           # file na ho to bina rok ke chale
+    def binance_get(url, session=None, **kwargs):
+        return (session.get if session is not None else requests.get)(url, **kwargs)
 import logging
 import threading
 from collections import deque
@@ -69,7 +74,8 @@ class OIFetcher:
             return None
 
         try:
-            resp = requests.get(url, headers=self.headers, params=params, timeout=5)
+            getter = binance_get if exchange == "binance" else requests.get      # Binance par sajha rok
+            resp = getter(url, headers=self.headers, params=params, timeout=5)
             if resp.status_code == 200:
                 data = resp.json()
                 oi = None

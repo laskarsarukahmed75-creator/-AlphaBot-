@@ -42,6 +42,13 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from collections import deque, defaultdict
 from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait as futures_wait
+try:
+    from binance_guard import binance_get, guard as binance_guard      # Binance REST ki sajha rok (circuit breaker)
+except Exception:                                                       # file na ho to bhi bot chale (bina rok ke)
+    binance_guard = None
+
+    def binance_get(url, session=None, **kwargs):
+        return (session.get if session is not None else requests.get)(url, **kwargs)
 import pytz
 import websocket
 
@@ -62,7 +69,7 @@ except ImportError:
                 return self._cache[asset]
             result = {"binance": None, "bybit": None, "okx": None}
             try:
-                r = requests.get(f"https://fapi.binance.com/fapi/v1/openInterest?symbol={asset}", timeout=4)
+                r = binance_get(f"https://fapi.binance.com/fapi/v1/openInterest?symbol={asset}", timeout=4)
                 if r.status_code == 200:
                     result["binance"] = float(r.json().get("openInterest", 0))
             except Exception:
@@ -99,7 +106,7 @@ except ImportError:
     HAS_PYMONGO = False
 
 # v13: Smart SL Brain - saara SL/TP yahin se (purana DynamicStopLoss / build_trade hata diya)
-from smart_sl import SmartSLBrain
+from smart_sl import SmartSLBrain, targets_from_pct
 
 # v14: Trade Autopsy (sirf observe karta hai; import fail ho to bot chalta rahega)
 try:
@@ -299,6 +306,14 @@ class Config:
     AUTOPSY_GAVE_BACK_R = float(os.getenv("AUTOPSY_GAVE_BACK_R", "0.75"))
     AUTOPSY_NO_FOLLOW_R = float(os.getenv("AUTOPSY_NO_FOLLOW_R", "0.25"))
 
+def plan_log_text(entry, sl, tp1, tp2, tp3, source, anchor=""):
+    """Log: trade ke SL/TP kis source se bane (SmartSL / fallback / DB) aur entry se kitne % door."""
+    def pct(x):
+        return abs(float(x) - float(entry)) / float(entry) * 100.0 if entry else 0.0
+    anc = f" [{anchor}]" if anchor else ""
+    return (f"src={source}{anc} | SL {pct(sl):.2f}% | TP1 {pct(tp1):.2f}% TP2 {pct(tp2):.2f}% TP3 {pct(tp3):.2f}%")
+
+
 # =====================================================================
 # TRADE MATH (close, TP booking aur dashboard sab isi se hisab karte hain)
 # =====================================================================
@@ -413,10 +428,12 @@ def fetch_klines_multi(asset, tf, limit=300, end_ms=None, only_src=None):
             _p = {"symbol": asset, "interval": interval, "limit": limit}
             if end_ms:
                 _p["endTime"] = int(end_ms)
-            r = requests.get(url, params=_p, timeout=15)
+            r = binance_get(url, params=_p, timeout=15)
         except Exception as e:
             logger.warning(f"Kline REST error ({host}) {asset} {interval}: {e}")
             continue
+        if getattr(r, "circuit_open", False):      # sajha rok khuli: baaki Binance hosts bhi band
+            break
         if r.status_code == 200:
             out = []
             for d in r.json():
@@ -681,6 +698,34 @@ class MongoDatabase:
                 self.db.candle_history.bulk_write(ops[i:i + 1000], ordered=False)
         except Exception as e:
             logger.warning(f"candle_history save error {asset} {timeframe}: {e}")
+
+    def log_candle_history_report(self):
+        """Startup par: candle_history me kitne docs, kis series me kitne, aur koi TTL index hai ya nahi."""
+        if self.db is None:
+            logger.info("🗄️ candle_history: Mongo connected nahi - report skip")
+            return
+        try:
+            col = self.db.candle_history
+            total = col.count_documents({})
+            series = []
+            for d in col.aggregate([{"$group": {"_id": {"a": "$asset", "t": "$timeframe"}, "n": {"$sum": 1},
+                                                "mn": {"$min": "$timestamp"}, "mx": {"$max": "$timestamp"}}},
+                                    {"$sort": {"_id.a": 1, "_id.t": 1}}]):
+                iv = _BINANCE_INTERVAL.get(d["_id"]["t"], d["_id"]["t"])
+                days = (d["mx"] - d["mn"]) / 86400.0
+                series.append(f"{d['_id']['a']}/{iv}={d['n']} ({days:.1f}d)")
+            idx = col.index_information()
+            ttl = {name: info.get("expireAfterSeconds") for name, info in idx.items()
+                   if info.get("expireAfterSeconds") is not None}
+            logger.info(f"🗄️ candle_history: {total} docs | {', '.join(series) or 'khali'} | "
+                        f"indexes: {', '.join(idx.keys())} | TTL index: {ttl or 'koi nahi'}")
+            if ttl:
+                logger.warning(
+                    f"⚠️ candle_history par TTL index mila {ttl}. Hamare docs me koi Date field nahi, isliye TTL inhe "
+                    f"delete nahi kar sakta, par hatana ho to Mongo shell me: "
+                    f"db.candle_history.dropIndex('{next(iter(ttl))}')")
+        except Exception as e:
+            logger.warning(f"candle_history report error: {e}")
 
     def prune_candle_history(self, asset, timeframe, before_ts):
         if self.db is None:
@@ -1506,7 +1551,7 @@ class BinanceFuturesStream:
                             last_id = self._last_agg_id.get(sym)
                         if last_id is not None:
                             params["fromId"] = last_id + 1
-                        r = self.session.get("https://fapi.binance.com/fapi/v1/aggTrades", params=params, timeout=5)
+                        r = binance_get("https://fapi.binance.com/fapi/v1/aggTrades", session=self.session, params=params, timeout=5)
                         if r.status_code != 200:
                             logger.debug(f"REST aggTrades {sym} HTTP {r.status_code}")
                             break
@@ -1553,9 +1598,9 @@ class BinanceFuturesStream:
     def _fetch_oi_value(self, symbol):
         """(oi, src). Binance futures pehle; block/fail ho to Bybit fallback (sirf % change chahiye)."""
         now = time.time()
-        if now >= self._oi_binance_blocked_until:
+        if now >= self._oi_binance_blocked_until and not (binance_guard is not None and binance_guard.is_open()):
             try:
-                r = self.session.get("https://fapi.binance.com/fapi/v1/openInterest",
+                r = binance_get("https://fapi.binance.com/fapi/v1/openInterest", session=self.session,
                                      params={"symbol": symbol.upper()}, timeout=5)
                 if r.status_code == 200:
                     payload = r.json()
@@ -1633,8 +1678,8 @@ class BinanceFuturesStream:
                     sym_up = symbol.upper()
                     if do_funding:
                         try:
-                            r = self.session.get(
-                                "https://fapi.binance.com/fapi/v1/premiumIndex",
+                            r = binance_get(
+                                "https://fapi.binance.com/fapi/v1/premiumIndex", session=self.session,
                                 params={"symbol": sym_up},
                                 timeout=5,
                             )
@@ -1651,8 +1696,8 @@ class BinanceFuturesStream:
 
                     if do_ob:
                         try:
-                            r = self.session.get(
-                                "https://fapi.binance.com/fapi/v1/depth",
+                            r = binance_get(
+                                "https://fapi.binance.com/fapi/v1/depth", session=self.session,
                                 params={"symbol": sym_up, "limit": 20},
                                 timeout=5,
                             )
@@ -1987,8 +2032,8 @@ class BinancePublicStream:
                 for symbol in Config.ASSETS:
                     if not self.running:
                         break
-                    resp = self.session.get(
-                        "https://api.binance.com/api/v3/ticker/price",
+                    resp = binance_get(
+                        "https://api.binance.com/api/v3/ticker/price", session=self.session,
                         params={"symbol": symbol},
                         timeout=5,
                     )
@@ -3643,7 +3688,7 @@ class TelegramPipeline:
             f"🎯 <b>TP1 ({Config.TP1_PCT:.2f}% - 50%):</b> <code>{tp1:.2f}</code>\n"
             f"🎯 <b>TP2 ({Config.TP2_PCT:.2f}% - 30% + Profit Lock):</b> <code>{tp2:.2f}</code>\n"
             f"<b>{tp3_label}:</b> <code>{tp3:.2f}</code>\n"
-            f"📦 <b>Qty:</b> <code>{quantity}</code> | <b>RR:</b> 1:{rr:.2f}\n"
+            f"📦 <b>Qty:</b> <code>{quantity}</code> | <b>RR (TP1):</b> 1:{rr:.2f}\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━\n"
             f"🧠 {html.escape(logic)}\n"
             f"🆔 <code>{signal_token or trade_id}</code>"
@@ -3761,7 +3806,7 @@ class BacktestEngine:
         cursor = start_ms
         while cursor < end_ms:
             try:
-                r = requests.get(url, params={
+                r = binance_get(url, params={
                     "symbol": symbol, "interval": interval,
                     "startTime": cursor, "limit": 1000
                 }, timeout=15)
@@ -4219,7 +4264,7 @@ def fetch_klines_rest(symbol: str, interval: str = "15m", days: int = 180) -> Li
     raw = []
     while cursor < end_ms:
         try:
-            r = requests.get("https://api.binance.com/api/v3/klines",
+            r = binance_get("https://api.binance.com/api/v3/klines",
                              params={"symbol": symbol, "interval": interval, "startTime": cursor, "limit": 1000},
                              timeout=15)
             if r.status_code != 200:
@@ -4602,11 +4647,16 @@ class AIOrchestrator:
                 entry = float(t.get('entry', 0))
                 sl = float(t.get('stop_loss', 0))
                 tp = float(t.get('take_profit', 0))
-                risk = abs(entry - sl) if abs(entry - sl) > 0 else entry * 0.01
                 d = t.get('direction', 'BUY')
-                tp1 = float(t.get('tp1') or (entry + risk if d == 'BUY' else entry - risk))
-                tp2 = float(t.get('tp2') or (entry + 2 * risk if d == 'BUY' else entry - 2 * risk))
-                tp3 = float(t.get('tp3') or tp)
+                # DB me saved SmartSL targets ko kabhi overwrite nahi karte. Sirf jo missing ho use fallback se bharte
+                # hain, aur fallback ATR/R-multiple nahi: seedha entry se TP1/TP2/TP3 = 1.0% / 1.5% / 3.0% (Config).
+                _fb1, _fb2, _fb3 = targets_from_pct(d, entry, Config)
+                _have = [bool(t.get('tp1')), bool(t.get('tp2')), bool(t.get('tp3') or tp)]
+                tp1 = float(t.get('tp1') or _fb1)
+                tp2 = float(t.get('tp2') or _fb2)
+                tp3 = float(t.get('tp3') or tp or _fb3)
+                logger.info(f"♻️ Restored trade {tid} {t.get('asset', '')} {d} | "
+                            + plan_log_text(entry, sl, tp1, tp2, tp3, "DB(SmartSL)" if all(_have) else "fallback(1.0/1.5/3.0%)"))
                 self.active_trades[tid] = {
                     'id': tid, 'asset': t.get('asset', ''), 'direction': d,
                     'entry': entry, 'sl': sl, 'tp': tp3,
@@ -5248,6 +5298,7 @@ class AIOrchestrator:
                 'risk_inr': sizing.get("risk_inr", 0.0), 'size_note': sizing.get("size_note", ""),
                 'notional': sizing.get("notional", 0.0),
                 'fast_track': True, 'runner': True,
+                'rr': dec.get('rr'), 'anchor_kind': dec.get('anchor_kind', ''),
             }
             self.impulse.mark_fired(asset)
             self.memory.update_state({"total_signals_generated": 1})
@@ -5346,7 +5397,8 @@ class AIOrchestrator:
             if signal.get('fast_track'):
                 sl, tp1, tp2, tp3 = signal['sl'], signal['tp1'], signal['tp2'], signal['tp3']
                 risk = abs(price - sl)
-                rr = float(signal.get('rr') or (abs(tp2 - price) / risk if risk > 0 else 0.0))
+                rr = float(signal.get('rr') or (abs(tp1 - price) / risk if risk > 0 else 0.0))   # rr = TP1 basis
+                plan_anchor = signal.get('anchor_kind', '')
             else:
                 sl_plan = self.smart_sl.plan(asset, direction, price)
                 if not sl_plan["ok"]:
@@ -5356,6 +5408,7 @@ class AIOrchestrator:
                     self.memory.update_state({"rejected_signals_count": 1})
                     return
                 sl, tp1, tp2, tp3, risk, rr = (sl_plan[k] for k in ("sl", "tp1", "tp2", "tp3", "risk", "rr"))
+                plan_anchor = sl_plan.get('anchor_kind', '')
             runner = bool(signal.get('runner'))
 
             sqs = signal['sqs']
@@ -5442,6 +5495,9 @@ class AIOrchestrator:
 
             self.memory.update_state({"accepted_signals_count": 1})
             logger.info(f"🚀 FINAL V10 SIGNAL FIRED: {asset} {direction} @ {price:.2f} | TP1:{tp1:.2f} TP2:{tp2:.2f} TP3:{tp3:.2f}")
+            logger.info(f"🎯 Plan {asset} {direction} | "
+                        + plan_log_text(price, sl, tp1, tp2, tp3, "SmartSL", plan_anchor)
+                        + f" | RR(TP1) {rr:.2f}")
         except Exception as e:
             logger.error(f"Error sending final signal: {e}", exc_info=True)
 
@@ -5740,7 +5796,7 @@ class AIOrchestrator:
                 for c in new_candles.values():
                     c["source"] = series_src
                 self.mongo.save_candle_history(asset, tf, sorted(new_candles.values(), key=lambda x: x["timestamp"]))
-            self.mongo.prune_candle_history(asset, tf, window_start - 7 * 86400)
+            self.mongo.prune_candle_history(asset, tf, window_start)      # retention = HISTORY_DAYS, koi TTL/extra margin nahi
             with self.topology.lock:
                 self.topology.long_history[tf][asset] = candles
             logger.info(f"📚 Long history {asset} ({label}): {len(candles)} candles "
@@ -5771,6 +5827,7 @@ class AIOrchestrator:
             f"range pos {b['range_pos_pct']}% | ret_total {b.get('ret_total_pct', 'NA')}%")
 
     def _load_all_long_history(self):
+        self.mongo.log_candle_history_report()
         jobs = [(a, tf) for a in Config.ASSETS for tf in (3600, 14400, 900)]   # 15m sabse bada - aakhir me
         ex = ThreadPoolExecutor(max_workers=3)
         futs = [ex.submit(self._load_long_history, a, tf) for a, tf in jobs]
