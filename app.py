@@ -423,12 +423,25 @@ def fetch_klines_multi(asset, tf, limit=300):
                 _kline_blocked_until[url] = now + 600
             logger.warning(f"Kline REST HTTP {r.status_code} ({host}) {asset} {interval}")
 
-    try:
-        r = requests.get("https://api.bybit.com/v5/market/kline",
-                         params={"category": "linear", "symbol": asset, "interval": _BYBIT_INTERVAL[tf],
-                                 "limit": limit}, timeout=15)
-        if r.status_code == 200:
-            rows = ((r.json().get("result") or {}).get("list")) or []
+    # Bybit: rate-limit par HTTP 200 + retCode != 0 + khali list aa sakti hai - isliye retCode check + retry
+    for attempt in range(3):
+        try:
+            r = requests.get("https://api.bybit.com/v5/market/kline",
+                             params={"category": "linear", "symbol": asset, "interval": _BYBIT_INTERVAL[tf],
+                                     "limit": limit}, timeout=15)
+            if r.status_code != 200:
+                logger.warning(f"Kline REST HTTP {r.status_code} (bybit) {asset} {interval} (try {attempt + 1})")
+                if r.status_code in (403, 429):
+                    time.sleep(2.0 * (attempt + 1))
+                    continue
+                break
+            js = r.json()
+            if js.get("retCode", 0) != 0:
+                logger.warning(f"Bybit kline retCode={js.get('retCode')} {js.get('retMsg')} "
+                               f"{asset} {interval} (try {attempt + 1})")
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            rows = ((js.get("result") or {}).get("list")) or []
             out = []
             for d in reversed(rows):                      # Bybit newest-first deta hai
                 ts = int(d[0]) // 1000
@@ -437,10 +450,11 @@ def fetch_klines_multi(asset, tf, limit=300):
                                 "close": float(d[4]), "volume": float(d[5]), "complete": True})
             if out:
                 return out, "bybit"
-        else:
-            logger.warning(f"Kline REST HTTP {r.status_code} (bybit) {asset} {interval}")
-    except Exception as e:
-        logger.warning(f"Kline REST error (bybit) {asset} {interval}: {e}")
+            logger.warning(f"Bybit kline empty for {asset} {interval} (try {attempt + 1})")
+            time.sleep(1.5 * (attempt + 1))
+        except Exception as e:
+            logger.warning(f"Kline REST error (bybit) {asset} {interval} (try {attempt + 1}): {e}")
+            time.sleep(1.5 * (attempt + 1))
     return [], None
 
 
@@ -5461,7 +5475,7 @@ class AIOrchestrator:
     def run(self):
         threading.Thread(target=start_health_server, args=(self,), daemon=True).start()
         threading.Thread(target=self._ping_self_loop, daemon=True).start()
-        with ThreadPoolExecutor(max_workers=5) as executor:
+        with ThreadPoolExecutor(max_workers=3) as executor:      # kam parallel = Bybit rate-limit se bachav
             futures = [executor.submit(self._load_and_backfill, asset, tf)
                        for asset in Config.ASSETS for tf in [60, 300, 900, 3600, 14400]]
             for _ in as_completed(futures):
